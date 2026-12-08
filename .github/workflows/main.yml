@@ -108,7 +108,7 @@ jobs:
             exit 0
           fi
 
-          mkdir -p /tmp/restore
+          sudo rm -rf /tmp/restore && mkdir -p /tmp/restore
           if ! gh release download dokploy-backup -R "$GH_REPO" -p "dokploy-backup.tar.gz" -D /tmp/restore 2>/dev/null; then
             echo "No previous backup found in $GH_REPO (fresh run). A new backup will be created automatically."
             exit 0
@@ -156,7 +156,7 @@ jobs:
             done
           fi
 
-          rm -rf /tmp/restore
+          sudo rm -rf /tmp/restore
           echo "Restore completed successfully!"
 
       - name: Start Cloudflare Named Tunnel, Auto-Router & 5m Private Sync
@@ -421,7 +421,7 @@ jobs:
             [ "$ENABLE_SYNC" = "true" ] || return 0
             [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] || return 0
             echo "[SYNC-BACKUP] Creating snapshot for $GH_REPO..."
-            rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes
+            sudo rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes
 
             sync
             sudo rsync -a /etc/dokploy/ /tmp/backup_stage/etc_dokploy/ 2>/dev/null || true
@@ -439,14 +439,15 @@ jobs:
               sudo rsync -a "${vdir}/" "/tmp/backup_stage/docker_volumes/${vname}/" 2>/dev/null || true
             done
 
+            sudo rm -f /tmp/dokploy-backup.tar.gz
             sudo tar -czf /tmp/dokploy-backup.tar.gz -C /tmp/backup_stage . 2>/dev/null
-            rm -rf /tmp/backup_stage
+            sudo rm -rf /tmp/backup_stage
 
             if ! gh release view dokploy-backup -R "$GH_REPO" >/dev/null 2>&1; then
               gh release create dokploy-backup -R "$GH_REPO" --title "Dokploy Auto Backup" --notes "Automated Dokploy & app state backup"
             fi
             gh release upload dokploy-backup /tmp/dokploy-backup.tar.gz -R "$GH_REPO" --clobber
-            rm -f /tmp/dokploy-backup.tar.gz
+            sudo rm -f /tmp/dokploy-backup.tar.gz
             echo "[SYNC-BACKUP] Snapshot uploaded to $GH_REPO!"
           }
 
@@ -489,7 +490,7 @@ jobs:
             exit 0
           fi
           echo "Running final backup to $GH_REPO..."
-          rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes
+          sudo rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes
           sync
           sudo rsync -a /etc/dokploy/ /tmp/backup_stage/etc_dokploy/ 2>/dev/null || true
           PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
@@ -503,10 +504,11 @@ jobs:
             [[ "$vname" == "metadata.db" ]] && continue
             sudo rsync -a "${vdir}/" "/tmp/backup_stage/docker_volumes/${vname}/" 2>/dev/null || true
           done
+          sudo rm -f /tmp/dokploy-backup.tar.gz
           sudo tar -czf /tmp/dokploy-backup.tar.gz -C /tmp/backup_stage . 2>/dev/null
-          rm -rf /tmp/backup_stage
+          sudo rm -rf /tmp/backup_stage
           if ! gh release view dokploy-backup -R "$GH_REPO" >/dev/null 2>&1; then
             gh release create dokploy-backup -R "$GH_REPO" --title "Dokploy Auto Backup" --notes "Automated Dokploy & app state backup"
           fi
           gh release upload dokploy-backup /tmp/dokploy-backup.tar.gz -R "$GH_REPO" --clobber || true
-          rm -f /tmp/dokploy-backup.tar.gz
+          sudo rm -f /tmp/dokploy-backup.tar.gz
