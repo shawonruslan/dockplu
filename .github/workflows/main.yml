@@ -1,4 +1,4 @@
-name: Self-Hosted Dokploy (Multi-Account Tailscale Funnel)
+name: Self-Hosted Dokploy (Cloudflare Tunnel)
 
 on:
   workflow_dispatch:
@@ -18,30 +18,20 @@ on:
         required: true
         default: true
         type: boolean
-      tailscale_hostname:
-        description: 'Hostname used on each Tailscale account (e.g. dokploy)'
+      domain:
+        description: 'Your Cloudflare root domain (e.g. metahawladar.dpdns.org)'
+        required: true
+        default: 'metahawladar.dpdns.org'
+        type: string
+      panel_subdomain:
+        description: 'Subdomain routed to Dokploy panel (port 3000)'
         required: true
         default: 'dokploy'
         type: string
-      tailscale_oauth_tag:
-        description: 'Tag assigned to your Tailscale OAuth clients (default: tag:dokploy)'
-        required: true
-        default: 'tag:dokploy'
-        type: string
-      app_slot_overrides:
-        description: 'Optional: pin app keyword to account line number (e.g. chromium=2,wordpress=1)'
-        required: false
-        default: ''
-        type: string
-      enable_trycloudflare_backup:
-        description: 'Use TryCloudflare if more apps are deployed than available Tailscale accounts'
-        required: true
-        default: true
-        type: boolean
 
 jobs:
   dokploy:
-    name: Run Dokploy + Multi-Account Tailscale Funnel
+    name: Run Dokploy + Cloudflare Named Tunnel
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
@@ -75,14 +65,15 @@ jobs:
           echo "Ports 80, 443, and 3000 are available."
 
       - name: Install Dokploy
+        env:
+          DOKPLOY_VER: ${{ inputs.dokploy_version }}
         run: |
-          VERSION="${{ inputs.dokploy_version }}"
-          echo "Installing Dokploy (version: $VERSION) with ADVERTISE_ADDR=$ADVERTISE_ADDR..."
+          echo "Installing Dokploy (version: $DOKPLOY_VER) with ADVERTISE_ADDR=$ADVERTISE_ADDR..."
 
-          if [ "$VERSION" = "latest" ] || [ "$VERSION" = "canary" ]; then
-            curl -sSL https://dokploy.com/install.sh | sudo DOKPLOY_VERSION="$VERSION" ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
+          if [ "$DOKPLOY_VER" = "latest" ] || [ "$DOKPLOY_VER" = "canary" ]; then
+            curl -sSL https://dokploy.com/install.sh | sudo DOKPLOY_VERSION="$DOKPLOY_VER" ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
           else
-            curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${VERSION}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
+            curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
           fi
 
       - name: Wait for Dokploy Web Interface
@@ -101,270 +92,45 @@ jobs:
           sudo docker ps -a || true
           exit 1
 
-      - name: Setup Multi-Account Tailscale Funnel & App Router
+      - name: Start Cloudflare Named Tunnel & Watchdog
         env:
-          TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
-          TS_AUTHKEY_1: ${{ secrets.TS_AUTHKEY }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          ROOT_DOMAIN: ${{ inputs.domain }}
+          PANEL_SUB: ${{ inputs.panel_subdomain }}
+          DURATION_INPUT: ${{ inputs.duration_minutes }}
         run: |
-          mkdir -p /tmp/ts_multi /tmp/cf_tunnels
-
-          curl -fsSL https://tailscale.com/install.sh | sh
-
-          slot=0
-          if [ -n "$TS_OAUTH_SECRET" ]; then
-            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
-              secret_val=$(echo "$raw_line" | tr -d '\r' | xargs)
-              [ -z "$secret_val" ] && continue
-              [[ "$secret_val" == \#* ]] && continue
-
-              slot=$((slot + 1))
-              proxy_port=$((8800 + slot))
-
-              if [ "$slot" -eq 1 ]; then
-                sudo tailscale up --auth-key="${secret_val}?ephemeral=true&preauthorized=true" --advertise-tags="${{ inputs.tailscale_oauth_tag }}" --hostname="${{ inputs.tailscale_hostname }}"
-                dom=$(sudo tailscale status --json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['Self']['DNSName'].rstrip('.'))")
-                echo "1|system|${dom}|${proxy_port}" >> /tmp/ts_multi/slots.txt
-                sudo tailscale funnel --bg --https=8443 3000 || true
-                echo "=========================================================="
-                echo " DOKPLOY PANEL (Account 1) : https://${dom}:8443"
-                echo "=========================================================="
-                {
-                  echo "## Permanent Dokploy & App URLs"
-                  echo ""
-                  echo "| Service / App | Permanent Root URL | Account Slot |"
-                  echo "| :--- | :--- | :--- |"
-                  echo "| **Dokploy Panel** | https://${dom}:8443 | Account 1 (\`:8443\`) |"
-                } >> "$GITHUB_STEP_SUMMARY"
-              else
-                sock="/tmp/ts_multi/sock_${slot}"
-                state="/tmp/ts_multi/state_${slot}"
-                wg_port=$((41640 + slot))
-
-                sudo tailscaled --tun=userspace-networking --state="$state" --socket="$sock" --port="$wg_port" > "/tmp/ts_multi/daemon_${slot}.log" 2>&1 &
-                echo $! > "/tmp/ts_multi/daemon_${slot}.pid"
-                sleep 2
-
-                sudo tailscale --socket="$sock" up --auth-key="${secret_val}?ephemeral=true&preauthorized=true" --advertise-tags="${{ inputs.tailscale_oauth_tag }}" --hostname="${{ inputs.tailscale_hostname }}"
-                dom=$(sudo tailscale --socket="$sock" status --json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['Self']['DNSName'].rstrip('.'))")
-                echo "${slot}|${sock}|${dom}|${proxy_port}" >> /tmp/ts_multi/slots.txt
-                echo " Tailscale Account ${slot} ready -> https://${dom}/"
-              fi
-            done <<< "$TS_OAUTH_SECRET"
-          elif [ -n "$TS_AUTHKEY_1" ]; then
-            sudo tailscale up --authkey="$TS_AUTHKEY_1" --hostname="${{ inputs.tailscale_hostname }}"
-            dom=$(sudo tailscale status --json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['Self']['DNSName'].rstrip('.'))")
-            echo "1|system|${dom}|8801" >> /tmp/ts_multi/slots.txt
-            sudo tailscale funnel --bg --https=8443 3000 || true
-            {
-              echo "## Permanent Dokploy & App URLs"
-              echo ""
-              echo "| Service / App | Permanent Root URL | Account Slot |"
-              echo "| :--- | :--- | :--- |"
-              echo "| **Dokploy Panel** | https://${dom}:8443 | Account 1 (\`:8443\`) |"
-            } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$CF_TUNNEL_TOKEN" ]; then
+            echo "ERROR: CF_TUNNEL_TOKEN secret is missing! Add it in GitHub Repo -> Settings -> Secrets -> Actions."
+            exit 1
           fi
 
-          # Start single lightweight Nginx container to route each slot's local port (8801+) to Traefik with its app Host header
-          cat << 'EOF' > /tmp/ts_multi/nginx.conf
-          events { worker_connections 1024; }
-          http {
-            server {
-              listen 127.0.0.1:8801;
-              location / { return 503 "No app assigned to Slot 1 yet."; }
-            }
-          }
-          EOF
+          mkdir -p /tmp/cf_tunnel
+          curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i /tmp/cloudflared.deb
+          rm -f /tmp/cloudflared.deb
 
-          sudo docker rm -f ts-multi-proxy >/dev/null 2>&1 || true
-          sudo docker run -d --name ts-multi-proxy --restart unless-stopped --network host \
-            -v /tmp/ts_multi/nginx.conf:/etc/nginx/nginx.conf:ro \
-            nginx:alpine
-
-          if [ "${{ inputs.enable_trycloudflare_backup }}" = "true" ]; then
-            curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-            sudo dpkg -i /tmp/cloudflared.deb
-            rm -f /tmp/cloudflared.deb
-          fi
-
-          start_cf_tunnel() {
-            local target_url="$1"
-            local log_file="$2"
-            local pid_file="$3"
-            local host_header="${4:-}"
-            if [ -n "$host_header" ]; then
-              cloudflared tunnel --no-autoupdate --protocol http2 --url "$target_url" --http-host-header "$host_header" > "$log_file" 2>&1 &
-            else
-              cloudflared tunnel --no-autoupdate --protocol http2 --url "$target_url" > "$log_file" 2>&1 &
-            fi
-            echo $! > "$pid_file"
-            local url=""
-            for i in $(seq 1 30); do
-              url=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$log_file" | head -n1 || true)
-              [ -n "$url" ] && break
-              sleep 2
-            done
-            [ -z "$url" ] && return 1
-            for i in $(seq 1 20); do
-              curl -s -o /dev/null --max-time 5 "$url" && break
-              sleep 2
-            done
-            echo "$url"
+          start_tunnel() {
+            cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_tunnel/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_tunnel/cloudflared.pid
           }
 
-          discover_app_hosts() {
-            {
-              sudo grep -rhoE 'Host\(`[^`]+`\)' /etc/dokploy/traefik/dynamic/ 2>/dev/null || true
-              sudo docker ps -q 2>/dev/null | xargs -r sudo docker inspect --format '{{json .Config.Labels}}' 2>/dev/null | grep -oE 'Host\(`[^`]+`\)' || true
-            } | sed -E 's/Host\(`([^`]+)`\)/\1/' | grep -E '\.' | grep -vE '^(localhost|127\.0\.0\.1|.*\.localhost|.*\.trycloudflare\.com|.*\.ts\.net)$' | sort -u || true
-          }
+          start_tunnel
+          sleep 4
 
-          assign_apps_to_slots() {
-            local hosts
-            hosts=$(discover_app_hosts)
-            local hosts_hash
-            hosts_hash=$(echo "$hosts" | sha256sum | awk '{print $1}')
-            if [ -f /tmp/ts_multi/last_hash ] && [ "$(cat /tmp/ts_multi/last_hash)" = "$hosts_hash" ]; then
-              return 0
-            fi
+          PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
+          echo "=========================================================="
+          echo " DOKPLOY PANEL : ${PANEL_URL}"
+          echo " APP WILDCARD  : https://*.${ROOT_DOMAIN} (set in Dokploy)"
+          echo "=========================================================="
 
-            python3 - "$hosts" "${{ inputs.app_slot_overrides }}" << 'PYEOF'
-          import os, sys
-
-          hosts = [h.strip() for h in sys.argv[1].splitlines() if h.strip()]
-          overrides_raw = sys.argv[2].strip()
-
-          slots = []
-          if os.path.exists('/tmp/ts_multi/slots.txt'):
-              with open('/tmp/ts_multi/slots.txt', 'r', encoding='utf-8') as f:
-                  for line in f:
-                      parts = line.strip().split('|')
-                      if len(parts) == 4:
-                          slots.append({'slot': parts[0], 'sock': parts[1], 'dom': parts[2], 'port': parts[3]})
-
-          assigned = {}
-          used_slots = set()
-          if os.path.exists('/tmp/ts_multi/app_map.txt'):
-              with open('/tmp/ts_multi/app_map.txt', 'r', encoding='utf-8') as f:
-                  for line in f:
-                      parts = line.strip().split('\t')
-                      if len(parts) == 4 and parts[0] in hosts:
-                          assigned[parts[0]] = parts[1]
-                          used_slots.add(parts[1])
-
-          overrides = []
-          for item in overrides_raw.split(','):
-              if '=' in item:
-                  k, v = item.strip().split('=', 1)
-                  overrides.append((k.strip().lower(), v.strip()))
-
-          slot_by_id = {s['slot']: s for s in slots}
-          for h in hosts:
-              if h in assigned:
-                  continue
-              chosen = None
-              for kw, target_slot in overrides:
-                  if kw and kw in h.lower() and target_slot in slot_by_id and target_slot not in used_slots:
-                      chosen = target_slot
-                      break
-              if not chosen:
-                  for s in slots:
-                      if s['slot'] not in used_slots:
-                          chosen = s['slot']
-                          break
-              if chosen:
-                  assigned[h] = chosen
-                  used_slots.add(chosen)
-
-          with open('/tmp/ts_multi/app_map.txt', 'w', encoding='utf-8') as f:
-              for h, sl in assigned.items():
-                  s = slot_by_id[sl]
-                  f.write(f"{h}\t{sl}\t{s['dom']}\t{s['port']}\n")
-
-          servers = []
-          for s in slots:
-              matched_host = next((h for h, sl in assigned.items() if sl == s['slot']), None)
-              if matched_host:
-                  servers.append(f"""
-            server {{
-              listen 127.0.0.1:{s['port']};
-              client_max_body_size 512M;
-              location / {{
-                proxy_pass http://127.0.0.1:80;
-                proxy_http_version 1.1;
-                proxy_set_header Host {matched_host};
-                proxy_set_header X-Real-IP $remote_addr;
-                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                proxy_set_header X-Forwarded-Proto https;
-                proxy_set_header Upgrade $http_upgrade;
-                proxy_set_header Connection $connection_upgrade;
-              }}
-            }}""")
-              else:
-                  servers.append(f"""
-            server {{
-              listen 127.0.0.1:{s['port']};
-              location / {{ return 503 "Tailscale Account {s['slot']} is ready — deploy an app in Dokploy."; }}
-            }}""")
-
-          nginx_conf = f"""events {{ worker_connections 1024; }}
-          http {{
-            map $http_upgrade $connection_upgrade {{
-              default upgrade;
-              '' close;
-            }}
-            {"".join(servers)}
-          }}
-          """
-          with open('/tmp/ts_multi/nginx.conf', 'w', encoding='utf-8') as f:
-              f.write(nginx_conf)
-          PYEOF
-
-            if sudo docker exec ts-multi-proxy nginx -t >/dev/null 2>&1; then
-              sudo docker exec ts-multi-proxy nginx -s reload
-              echo "$hosts_hash" > /tmp/ts_multi/last_hash
-
-              while IFS=$'\t' read -r host slot dom port; do
-                [ -z "$host" ] && continue
-                local sock
-                sock=$(awk -F'|' -v s="$slot" '$1==s {print $2; exit}' /tmp/ts_multi/slots.txt)
-                if [ "$sock" = "system" ]; then
-                  sudo tailscale funnel --bg --https=443 "$port" >/dev/null 2>&1 || true
-                else
-                  sudo tailscale --socket="$sock" funnel --bg --https=443 "$port" >/dev/null 2>&1 || true
-                fi
-
-                local url="https://${dom}/"
-                if ! grep -q "| \`${host}\` | ${url} |" "$GITHUB_STEP_SUMMARY" 2>/dev/null; then
-                  echo "=========================================================="
-                  echo " APP ASSIGNED TO TAILSCALE ACCOUNT ${slot}!"
-                  echo " Dokploy Host : ${host}"
-                  echo " Permanent URL: ${url}"
-                  echo "=========================================================="
-                  echo "| \`${host}\` | ${url} | Account ${slot} |" >> "$GITHUB_STEP_SUMMARY"
-                fi
-              done < /tmp/ts_multi/app_map.txt
-            fi
-
-            if [ "${{ inputs.enable_trycloudflare_backup }}" = "true" ]; then
-              for host in $hosts; do
-                if grep -q "^${host}	" /tmp/ts_multi/app_map.txt 2>/dev/null; then
-                  continue
-                fi
-                safe_name=$(echo "$host" | tr -c 'a-zA-Z0-9_-' '_')
-                pid_file="/tmp/cf_tunnels/app_${safe_name}.pid"
-                log_file="/tmp/cf_tunnels/app_${safe_name}.log"
-                url_file="/tmp/cf_tunnels/app_${safe_name}.url"
-                if [ ! -f "$pid_file" ] || ! kill -0 "$(cat "$pid_file" 2>/dev/null)" 2>/dev/null; then
-                  APP_URL=$(start_cf_tunnel "http://127.0.0.1:80" "$log_file" "$pid_file" "$host") || true
-                  if [ -n "$APP_URL" ]; then
-                    echo "$APP_URL" > "$url_file"
-                    echo "[TRYCLOUDFLARE OVERFLOW] $host -> $APP_URL"
-                    echo "| \`${host}\` | ${APP_URL} | TryCloudflare Backup |" >> "$GITHUB_STEP_SUMMARY"
-                  fi
-                fi
-              done
-            fi
-          }
+          {
+            echo "## Permanent Dokploy & App URLs"
+            echo ""
+            echo "| Service | Permanent URL |"
+            echo "| :--- | :--- |"
+            echo "| **Dokploy Panel** | ${PANEL_URL} |"
+            echo "| **Deployed Apps** | \`https://<app>.${ROOT_DOMAIN}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
           auto_patch_wordpress() {
             for cid in $(sudo docker ps -q 2>/dev/null); do
@@ -379,25 +145,13 @@ jobs:
               fi
               [ -z "$wp_host" ] && continue
 
-              local app_url=""
-              if [ -f /tmp/ts_multi/app_map.txt ]; then
-                local dom
-                dom=$(awk -F'\t' -v h="$wp_host" '$1==h {print $3; exit}' /tmp/ts_multi/app_map.txt || true)
-                [ -n "$dom" ] && app_url="https://${dom}"
-              fi
-              if [ -z "$app_url" ]; then
-                local safe_name
-                safe_name=$(echo "$wp_host" | tr -c 'a-zA-Z0-9_-' '_')
-                [ -f "/tmp/cf_tunnels/app_${safe_name}.url" ] && app_url=$(cat "/tmp/cf_tunnels/app_${safe_name}.url")
-              fi
-              [ -z "$app_url" ] && continue
-
-              local stamp_file="/tmp/cf_tunnels/wp_patched_${cid}"
+              local app_url="https://${wp_host}"
+              local stamp_file="/tmp/cf_tunnel/wp_patched_${cid}"
               if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$app_url" ]; then
                 continue
               fi
 
-              local tmp_cfg="/tmp/cf_tunnels/wp_cfg_${cid}.php"
+              local tmp_cfg="/tmp/cf_tunnel/wp_cfg_${cid}.php"
               if sudo docker cp "${cid}:/var/www/html/wp-config.php" "$tmp_cfg" 2>/dev/null; then
                 sudo chown "$(id -u):$(id -g)" "$tmp_cfg"
                 sudo chmod 644 "$tmp_cfg"
@@ -407,17 +161,17 @@ jobs:
           with open(path, 'r', encoding='utf-8') as f:
               content = f.read()
           content = re.sub(
-              r"\n?// AUTO_TRYCLOUDFLARE_FIX_START.*?// AUTO_TRYCLOUDFLARE_FIX_END\n?",
+              r"\n?// AUTO_CF_HTTPS_FIX_START.*?// AUTO_CF_HTTPS_FIX_END\n?",
               "\n",
               content,
               flags=re.DOTALL,
           )
           inject = (
-              "\n// AUTO_TRYCLOUDFLARE_FIX_START\n"
+              "\n// AUTO_CF_HTTPS_FIX_START\n"
               "$_SERVER['HTTPS'] = 'on';\n"
               f"if (!defined('WP_HOME')) define('WP_HOME', '{url}');\n"
               f"if (!defined('WP_SITEURL')) define('WP_SITEURL', '{url}');\n"
-              "// AUTO_TRYCLOUDFLARE_FIX_END\n"
+              "// AUTO_CF_HTTPS_FIX_END\n"
           )
           if content.startswith('<?php'):
               content = '<?php' + inject + content[5:]
@@ -435,19 +189,24 @@ jobs:
             done
           }
 
-          DURATION="${{ inputs.duration_minutes }}"
+          DURATION="$DURATION_INPUT"
           if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -gt 350 ]; then
             DURATION=350
           fi
           TOTAL_SECONDS=$((DURATION * 60))
           ELAPSED=0
 
-          echo "Watchdog active for ${DURATION} minutes (polling apps every 15s)..."
+          echo "Watchdog active for ${DURATION} minutes..."
           while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
             sleep 15
             ELAPSED=$((ELAPSED + 15))
 
-            assign_apps_to_slots || true
+            CF_PID=$(cat /tmp/cf_tunnel/cloudflared.pid 2>/dev/null || true)
+            if [ -z "$CF_PID" ] || ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "[WARN] cloudflared exited; restarting..."
+              start_tunnel
+            fi
+
             auto_patch_wordpress || true
 
             if [ $((ELAPSED % 900)) -eq 0 ]; then
@@ -455,11 +214,3 @@ jobs:
             fi
           done
           echo "Requested duration (${DURATION}m) reached. Shutting down."
-
-      - name: Cleanup Tailscale Nodes
-        if: ${{ always() }}
-        run: |
-          sudo tailscale logout || true
-          for sock in /tmp/ts_multi/sock_*; do
-            [ -S "$sock" ] && sudo tailscale --socket="$sock" logout || true
-          done
