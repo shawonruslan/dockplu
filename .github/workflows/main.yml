@@ -1,4 +1,4 @@
-name: Self-Hosted Dokploy (Cloudflare Auto-Router)
+name: Self-Hosted Dokploy (Cloudflare Auto-Router + 5m Sync Backup)
 
 on:
   workflow_dispatch:
@@ -28,12 +28,19 @@ on:
         required: true
         default: 'dokploy'
         type: string
+      enable_backup_sync:
+        description: 'Auto-restore previous session & sync backups every 5m to GitHub Releases'
+        required: true
+        default: true
+        type: boolean
 
 jobs:
   dokploy:
-    name: Run Dokploy + Cloudflare Auto-Router
+    name: Run Dokploy + Cloudflare + 5m Realtime Backup
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    permissions:
+      contents: write
 
     steps:
       - name: Free Runner Disk Space
@@ -92,12 +99,78 @@ jobs:
           sudo docker ps -a || true
           exit 1
 
-      - name: Start Cloudflare Named Tunnel & Auto-Router
+      - name: Restore Previous Dokploy & App Backup
+        if: ${{ inputs.enable_backup_sync }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p /tmp/restore
+          if ! gh release download dokploy-backup -R "$GH_REPO" -p "dokploy-backup.tar.gz" -D /tmp/restore 2>/dev/null; then
+            echo "No previous backup found (fresh run). A new backup will be created automatically."
+            exit 0
+          fi
+
+          echo "Backup found! Restoring Dokploy state, apps, and volumes..."
+          tar -xzf /tmp/restore/dokploy-backup.tar.gz -C /tmp/restore
+
+          # Scale down dokploy web while restoring DB
+          sudo docker service scale dokploy=0 >/dev/null 2>&1 || true
+          sleep 3
+
+          # Restore /etc/dokploy (Traefik dynamic configs, compose files, keys)
+          if [ -d /tmp/restore/etc_dokploy ]; then
+            sudo rsync -a /tmp/restore/etc_dokploy/ /etc/dokploy/
+          fi
+
+          # Restore Docker volumes (excluding dokploy-postgres which is restored via SQL dump)
+          if [ -d /tmp/restore/docker_volumes ]; then
+            for vdir in /tmp/restore/docker_volumes/*; do
+              [ -d "$vdir" ] || continue
+              vname=$(basename "$vdir")
+              [[ "$vname" == dokploy-postgres* ]] && continue
+              sudo mkdir -p "/var/lib/docker/volumes/${vname}"
+              sudo rsync -a "${vdir}/" "/var/lib/docker/volumes/${vname}/"
+            done
+          fi
+
+          # Restore Dokploy Postgres database (users, projects, apps, domains, env vars)
+          if [ -f /tmp/restore/dokploy_db.sql ]; then
+            PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+            if [ -n "$PG_CID" ]; then
+              sudo docker exec -i "$PG_CID" psql -U dokploy -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'dokploy' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
+              sudo docker exec -i "$PG_CID" psql -U dokploy -d postgres -c "DROP DATABASE IF EXISTS dokploy;" >/dev/null 2>&1 || true
+              sudo docker exec -i "$PG_CID" psql -U dokploy -d postgres -c "CREATE DATABASE dokploy;" >/dev/null 2>&1 || true
+              sudo docker exec -i "$PG_CID" psql -U dokploy -d dokploy < /tmp/restore/dokploy_db.sql >/dev/null 2>&1 || true
+              echo "Dokploy database restored!"
+            fi
+          fi
+
+          # Bring Dokploy service back up
+          sudo docker service scale dokploy=1 >/dev/null 2>&1 || true
+          sleep 5
+
+          # Auto-start any restored Docker Compose apps
+          if [ -d /etc/dokploy/compose ]; then
+            for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
+              cdir=$(dirname "$cfile")
+              echo "Starting restored compose app in $cdir ..."
+              (cd "$cdir" && sudo docker compose up -d) || true
+            done
+          fi
+
+          rm -rf /tmp/restore
+          echo "Restore completed successfully!"
+
+      - name: Start Cloudflare Named Tunnel, Auto-Router & 5m Realtime Backup
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           ROOT_DOMAIN: ${{ inputs.domain }}
           PANEL_SUB: ${{ inputs.panel_subdomain }}
           DURATION_INPUT: ${{ inputs.duration_minutes }}
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if [ -z "$CF_TUNNEL_TOKEN" ]; then
             echo "ERROR: CF_TUNNEL_TOKEN secret is missing! Add it in GitHub Repo -> Settings -> Secrets -> Actions."
@@ -106,10 +179,10 @@ jobs:
 
           mkdir -p /tmp/cf_router
 
-          # Start lightweight Nginx on 127.0.0.1:8800 to auto-map any Dokploy app domain -> *.<ROOT_DOMAIN>
           cat << 'EOF' > /tmp/cf_router/nginx.conf
           events { worker_connections 1024; }
           http {
+            server_names_hash_bucket_size 256;
             map $http_upgrade $connection_upgrade {
               default upgrade;
               '' close;
@@ -231,6 +304,7 @@ jobs:
 
           nginx_conf = f"""events {{ worker_connections 1024; }}
           http {{
+            server_names_hash_bucket_size 256;
             map $http_upgrade $connection_upgrade {{
               default upgrade;
               '' close;
@@ -256,7 +330,7 @@ jobs:
               f.write(nginx_conf)
           PYEOF
 
-            if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
+            if sudo docker exec cf-auto-proxy nginx -t; then
               sudo docker exec cf-auto-proxy nginx -s reload
               echo "$hosts_hash" > /tmp/cf_router/last_hash
 
@@ -272,6 +346,8 @@ jobs:
                   echo "| \`${pub%%.*}\` | ${url} | \`${orig}\` |" >> "$GITHUB_STEP_SUMMARY"
                 fi
               done < /tmp/cf_router/app_map.txt
+            else
+              echo "[ERROR] Nginx config test failed!"
             fi
           }
 
@@ -339,6 +415,38 @@ jobs:
             done
           }
 
+          run_backup() {
+            [ "$ENABLE_SYNC" = "true" ] || return 0
+            echo "[SYNC-BACKUP] Creating snapshot..."
+            rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes
+
+            sync
+            sudo rsync -a /etc/dokploy/ /tmp/backup_stage/etc_dokploy/ 2>/dev/null || true
+
+            PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+            if [ -n "$PG_CID" ]; then
+              sudo docker exec "$PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists > /tmp/backup_stage/dokploy_db.sql 2>/dev/null || true
+            fi
+
+            for vdir in /var/lib/docker/volumes/*; do
+              [ -d "$vdir" ] || continue
+              vname=$(basename "$vdir")
+              [[ "$vname" == dokploy-postgres* ]] && continue
+              [[ "$vname" == "metadata.db" ]] && continue
+              sudo rsync -a "${vdir}/" "/tmp/backup_stage/docker_volumes/${vname}/" 2>/dev/null || true
+            done
+
+            sudo tar -czf /tmp/dokploy-backup.tar.gz -C /tmp/backup_stage . 2>/dev/null
+            rm -rf /tmp/backup_stage
+
+            if ! gh release view dokploy-backup -R "$GH_REPO" >/dev/null 2>&1; then
+              gh release create dokploy-backup -R "$GH_REPO" --title "Dokploy Auto Backup" --notes "Automated Dokploy & app state backup"
+            fi
+            gh release upload dokploy-backup /tmp/dokploy-backup.tar.gz -R "$GH_REPO" --clobber
+            rm -f /tmp/dokploy-backup.tar.gz
+            echo "[SYNC-BACKUP] Snapshot uploaded to dokploy-backup release!"
+          }
+
           DURATION="$DURATION_INPUT"
           if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -gt 350 ]; then
             DURATION=350
@@ -360,8 +468,38 @@ jobs:
             sync_app_routes || true
             auto_patch_wordpress || true
 
-            if [ $((ELAPSED % 900)) -eq 0 ]; then
-              echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK"
+            if [ $((ELAPSED % 300)) -eq 0 ]; then
+              echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing backup..."
+              run_backup || true
             fi
           done
           echo "Requested duration (${DURATION}m) reached. Shutting down."
+
+      - name: Final Backup Before Shutdown
+        if: ${{ always() && inputs.enable_backup_sync }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          echo "Running final backup before runner stops..."
+          rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes
+          sync
+          sudo rsync -a /etc/dokploy/ /tmp/backup_stage/etc_dokploy/ 2>/dev/null || true
+          PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+          if [ -n "$PG_CID" ]; then
+            sudo docker exec "$PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists > /tmp/backup_stage/dokploy_db.sql 2>/dev/null || true
+          fi
+          for vdir in /var/lib/docker/volumes/*; do
+            [ -d "$vdir" ] || continue
+            vname=$(basename "$vdir")
+            [[ "$vname" == dokploy-postgres* ]] && continue
+            [[ "$vname" == "metadata.db" ]] && continue
+            sudo rsync -a "${vdir}/" "/tmp/backup_stage/docker_volumes/${vname}/" 2>/dev/null || true
+          done
+          sudo tar -czf /tmp/dokploy-backup.tar.gz -C /tmp/backup_stage . 2>/dev/null
+          rm -rf /tmp/backup_stage
+          if ! gh release view dokploy-backup -R "$GH_REPO" >/dev/null 2>&1; then
+            gh release create dokploy-backup -R "$GH_REPO" --title "Dokploy Auto Backup" --notes "Automated Dokploy & app state backup"
+          fi
+          gh release upload dokploy-backup /tmp/dokploy-backup.tar.gz -R "$GH_REPO" --clobber || true
+          rm -f /tmp/dokploy-backup.tar.gz
