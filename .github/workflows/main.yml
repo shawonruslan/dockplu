@@ -1,4 +1,4 @@
-name: Self-Hosted Dokploy (Cloudflare Tunnel)
+name: Self-Hosted Dokploy (Cloudflare Auto-Router)
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ on:
 
 jobs:
   dokploy:
-    name: Run Dokploy + Cloudflare Named Tunnel
+    name: Run Dokploy + Cloudflare Auto-Router
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
@@ -92,7 +92,7 @@ jobs:
           sudo docker ps -a || true
           exit 1
 
-      - name: Start Cloudflare Named Tunnel & Watchdog
+      - name: Start Cloudflare Named Tunnel & Auto-Router
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           ROOT_DOMAIN: ${{ inputs.domain }}
@@ -104,14 +104,45 @@ jobs:
             exit 1
           fi
 
-          mkdir -p /tmp/cf_tunnel
+          mkdir -p /tmp/cf_router
+
+          # Start lightweight Nginx on 127.0.0.1:8800 to auto-map any Dokploy app domain -> *.<ROOT_DOMAIN>
+          cat << 'EOF' > /tmp/cf_router/nginx.conf
+          events { worker_connections 1024; }
+          http {
+            map $http_upgrade $connection_upgrade {
+              default upgrade;
+              '' close;
+            }
+            server {
+              listen 127.0.0.1:8800 default_server;
+              client_max_body_size 512M;
+              location / {
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }
+            }
+          }
+          EOF
+
+          sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+          sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+            -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+            nginx:alpine
+
           curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
           sudo dpkg -i /tmp/cloudflared.deb
           rm -f /tmp/cloudflared.deb
 
           start_tunnel() {
-            cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_tunnel/cloudflared.log 2>&1 &
-            echo $! > /tmp/cf_tunnel/cloudflared.pid
+            cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
           }
 
           start_tunnel
@@ -120,17 +151,129 @@ jobs:
           PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
           echo "=========================================================="
           echo " DOKPLOY PANEL : ${PANEL_URL}"
-          echo " APP WILDCARD  : https://*.${ROOT_DOMAIN} (set in Dokploy)"
+          echo " AUTO-ROUTER   : https://<app>.${ROOT_DOMAIN}"
           echo "=========================================================="
 
           {
             echo "## Permanent Dokploy & App URLs"
             echo ""
-            echo "| Service | Permanent URL |"
-            echo "| :--- | :--- |"
-            echo "| **Dokploy Panel** | ${PANEL_URL} |"
-            echo "| **Deployed Apps** | \`https://<app>.${ROOT_DOMAIN}\` |"
+            echo "| Service / App | Permanent URL | Dokploy Internal Host |"
+            echo "| :--- | :--- | :--- |"
+            echo "| **Dokploy Panel** | ${PANEL_URL} | \`127.0.0.1:3000\` |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+          discover_app_hosts() {
+            {
+              sudo grep -rhoE 'Host\(`[^`]+`\)' /etc/dokploy/traefik/dynamic/ 2>/dev/null || true
+              sudo docker ps -q 2>/dev/null | xargs -r sudo docker inspect --format '{{json .Config.Labels}}' 2>/dev/null | grep -oE 'Host\(`[^`]+`\)' || true
+            } | sed -E 's/Host\(`([^`]+)`\)/\1/' | grep -E '\.' | grep -vE "^(localhost|127\.0\.0\.1|.*\.localhost|${PANEL_SUB}\.${ROOT_DOMAIN})$" | sort -u || true
+          }
+
+          sync_app_routes() {
+            local hosts
+            hosts=$(discover_app_hosts)
+            local hosts_hash
+            hosts_hash=$(echo "$hosts" | sha256sum | awk '{print $1}')
+            if [ -f /tmp/cf_router/last_hash ] && [ "$(cat /tmp/cf_router/last_hash)" = "$hosts_hash" ]; then
+              return 0
+            fi
+
+            python3 - "$hosts" "$ROOT_DOMAIN" "$PANEL_SUB" << 'PYEOF'
+          import re, sys
+
+          hosts = [h.strip() for h in sys.argv[1].splitlines() if h.strip()]
+          root_domain = sys.argv[2].strip().lower()
+          panel_sub = sys.argv[3].strip().lower()
+
+          used_subs = {panel_sub}
+          mappings = []
+
+          for h in hosts:
+              hl = h.lower()
+              if hl.endswith('.' + root_domain):
+                  sub = hl[:-(len(root_domain) + 1)]
+                  used_subs.add(sub)
+                  mappings.append((h, hl, False))
+              else:
+                  base = re.sub(r'[^a-z0-9-]', '-', hl.split('.')[0]).strip('-') or 'app'
+                  sub = base
+                  idx = 2
+                  while sub in used_subs:
+                      sub = f"{base}-{idx}"
+                      idx += 1
+                  used_subs.add(sub)
+                  public_host = f"{sub}.{root_domain}"
+                  mappings.append((h, public_host, True))
+
+          with open('/tmp/cf_router/app_map.txt', 'w', encoding='utf-8') as f:
+              for orig, pub, _ in mappings:
+                  f.write(f"{orig}\t{pub}\n")
+
+          servers = []
+          for orig, pub, needs_alias in mappings:
+              if needs_alias:
+                  servers.append(f"""
+            server {{
+              listen 127.0.0.1:8800;
+              server_name {pub};
+              client_max_body_size 512M;
+              location / {{
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host {orig};
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}""")
+
+          nginx_conf = f"""events {{ worker_connections 1024; }}
+          http {{
+            map $http_upgrade $connection_upgrade {{
+              default upgrade;
+              '' close;
+            }}
+            {"".join(servers)}
+            server {{
+              listen 127.0.0.1:8800 default_server;
+              client_max_body_size 512M;
+              location / {{
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}
+          }}
+          """
+          with open('/tmp/cf_router/nginx.conf', 'w', encoding='utf-8') as f:
+              f.write(nginx_conf)
+          PYEOF
+
+            if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
+              sudo docker exec cf-auto-proxy nginx -s reload
+              echo "$hosts_hash" > /tmp/cf_router/last_hash
+
+              while IFS=$'\t' read -r orig pub; do
+                [ -z "$orig" ] && continue
+                local url="https://${pub}"
+                if ! grep -q "| ${url} |" "$GITHUB_STEP_SUMMARY" 2>/dev/null; then
+                  echo "=========================================================="
+                  echo " APP AUTO-LINKED!"
+                  echo " Public URL   : ${url}"
+                  echo " Dokploy Host : ${orig}"
+                  echo "=========================================================="
+                  echo "| \`${pub%%.*}\` | ${url} | \`${orig}\` |" >> "$GITHUB_STEP_SUMMARY"
+                fi
+              done < /tmp/cf_router/app_map.txt
+            fi
+          }
 
           auto_patch_wordpress() {
             for cid in $(sudo docker ps -q 2>/dev/null); do
@@ -145,13 +288,20 @@ jobs:
               fi
               [ -z "$wp_host" ] && continue
 
-              local app_url="https://${wp_host}"
-              local stamp_file="/tmp/cf_tunnel/wp_patched_${cid}"
+              local pub_host="$wp_host"
+              if [ -f /tmp/cf_router/app_map.txt ]; then
+                local mapped
+                mapped=$(awk -F'\t' -v h="$wp_host" '$1==h {print $2; exit}' /tmp/cf_router/app_map.txt || true)
+                [ -n "$mapped" ] && pub_host="$mapped"
+              fi
+
+              local app_url="https://${pub_host}"
+              local stamp_file="/tmp/cf_router/wp_patched_${cid}"
               if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$app_url" ]; then
                 continue
               fi
 
-              local tmp_cfg="/tmp/cf_tunnel/wp_cfg_${cid}.php"
+              local tmp_cfg="/tmp/cf_router/wp_cfg_${cid}.php"
               if sudo docker cp "${cid}:/var/www/html/wp-config.php" "$tmp_cfg" 2>/dev/null; then
                 sudo chown "$(id -u):$(id -g)" "$tmp_cfg"
                 sudo chmod 644 "$tmp_cfg"
@@ -201,12 +351,13 @@ jobs:
             sleep 15
             ELAPSED=$((ELAPSED + 15))
 
-            CF_PID=$(cat /tmp/cf_tunnel/cloudflared.pid 2>/dev/null || true)
+            CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
             if [ -z "$CF_PID" ] || ! kill -0 "$CF_PID" 2>/dev/null; then
               echo "[WARN] cloudflared exited; restarting..."
               start_tunnel
             fi
 
+            sync_app_routes || true
             auto_patch_wordpress || true
 
             if [ $((ELAPSED % 900)) -eq 0 ]; then
