@@ -97,6 +97,88 @@ jobs:
           sudo docker ps -a || true
           exit 1
 
+      - name: Install GitHub Release Backup Helper
+        if: ${{ inputs.enable_backup_sync }}
+        run: |
+          cat << 'PYEOF' > /tmp/gh_release_sync.py
+          import json, os, subprocess, sys
+
+          def resolve_via_public_dns(host):
+              for dns in ("1.1.1.1", "8.8.8.8"):
+                  p = subprocess.run(["dig", f"@{dns}", "+short", "A", host], capture_output=True, text=True)
+                  for line in p.stdout.splitlines():
+                      line = line.strip()
+                      if line and line[0].isdigit():
+                          return line
+              return None
+
+          def curl_opts():
+              opts = []
+              for h in ("api.github.com", "uploads.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+                  ip = resolve_via_public_dns(h)
+                  if ip:
+                      opts.extend(["--resolve", f"{h}:443:{ip}"])
+              return opts
+
+          def api_req(method, url, token, data=None, file_path=None, accept="application/vnd.github+json"):
+              cmd = ["curl", "-fsSL", "-X", method, "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
+              cmd.extend(curl_opts())
+              if data is not None:
+                  cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(data)])
+              if file_path is not None:
+                  cmd.extend(["-H", "Content-Type: application/gzip", "--data-binary", f"@{file_path}"])
+              cmd.append(url)
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+          mode = sys.argv[1]
+          repo = os.environ["GH_REPO"]
+          token = os.environ["GH_TOKEN"]
+          tag = "dokploy-backup"
+          asset_name = "dokploy-backup.tar.gz"
+          local_file = sys.argv[2]
+
+          if mode == "download":
+              r = api_req("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}", token)
+              if r.returncode != 0:
+                  print(f"No release '{tag}' found yet in {repo}: {r.stderr.strip()}")
+                  sys.exit(2)
+              rel = json.loads(r.stdout)
+              asset = next((a for a in rel.get("assets", []) if a["name"] == asset_name), None)
+              if not asset:
+                  print(f"No '{asset_name}' asset in release '{tag}'.")
+                  sys.exit(2)
+              cmd = ["curl", "-fsSL", "-L", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream", "-o", local_file]
+              cmd.extend(curl_opts())
+              cmd.append(asset["url"])
+              dl = subprocess.run(cmd, capture_output=True, text=True)
+              if dl.returncode != 0:
+                  print(f"[ERROR] Asset download failed: {dl.stderr.strip()}")
+                  sys.exit(1)
+              print(f"Downloaded {asset_name} ({os.path.getsize(local_file)} bytes)")
+
+          elif mode == "upload":
+              r = api_req("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}", token)
+              if r.returncode != 0:
+                  cr = api_req("POST", f"https://api.github.com/repos/{repo}/releases", token, data={"tag_name": tag, "name": "Dokploy Auto Backup", "body": "Automated Dokploy & app state backup"})
+                  if cr.returncode != 0:
+                      print(f"[ERROR] Failed to create release: {cr.stderr.strip()}")
+                      sys.exit(1)
+                  rel = json.loads(cr.stdout)
+              else:
+                  rel = json.loads(r.stdout)
+
+              for a in rel.get("assets", []):
+                  if a["name"] == asset_name:
+                      api_req("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{a['id']}", token)
+
+              up_url = f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets?name={asset_name}"
+              up = api_req("POST", up_url, token, file_path=local_file)
+              if up.returncode != 0:
+                  print(f"[ERROR] Backup upload failed: {up.stderr.strip()}")
+                  sys.exit(1)
+              print(f"[SYNC-BACKUP] Uploaded {asset_name} ({os.path.getsize(local_file)} bytes) to {repo}!")
+          PYEOF
+
       - name: Restore Previous Dokploy & All Apps (from Private Repo)
         if: ${{ inputs.enable_backup_sync }}
         env:
@@ -109,9 +191,16 @@ jobs:
           fi
 
           sudo rm -rf /tmp/restore && mkdir -p /tmp/restore
-          if ! gh release download dokploy-backup -R "$GH_REPO" -p "dokploy-backup.tar.gz" -D /tmp/restore 2>/dev/null; then
+          set +e
+          python3 /tmp/gh_release_sync.py download /tmp/restore/dokploy-backup.tar.gz
+          dl_rc=$?
+          set -e
+          if [ "$dl_rc" -eq 2 ]; then
             echo "No previous backup found in $GH_REPO (fresh run). A new backup will be created automatically."
             exit 0
+          elif [ "$dl_rc" -ne 0 ]; then
+            echo "[ERROR] Backup download failed!"
+            exit 1
           fi
 
           echo "Backup found in $GH_REPO! Restoring Dokploy, all app volumes, bind mounts, and databases..."
@@ -469,13 +558,11 @@ jobs:
             echo "[SYNC-BACKUP] Creating universal snapshot for $GH_REPO..."
             sudo rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes /tmp/backup_stage/vol_labels /tmp/backup_stage/app_dumps /tmp/backup_stage/host_binds/root
 
-            # 1. Dump Dokploy Postgres
             PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
             if [ -n "$PG_CID" ]; then
               sudo docker exec "$PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists --no-owner --no-acl > /tmp/backup_stage/dokploy_db.sql 2>/dev/null || true
             fi
 
-            # 2. Take consistent SQL dumps for ALL running MySQL/MariaDB/Postgres app DBs
             local app_cids=()
             for cid in $(sudo docker ps -q 2>/dev/null); do
               cname=$(sudo docker inspect --format '{{.Name}}' "$cid" | sed 's|^/||')
@@ -496,7 +583,6 @@ jobs:
               fi
             done
 
-            # 3. Live non-blocking sync (zero pause/freeze)
             sync
             sudo rsync -a --numeric-ids /etc/dokploy/ /tmp/backup_stage/etc_dokploy/ 2>/dev/null || true
 
@@ -509,7 +595,6 @@ jobs:
               sudo rsync -a --numeric-ids "${vdir}/" "/tmp/backup_stage/docker_volumes/${vname}/" 2>/dev/null || true
             done
 
-            # Also back up any custom host bind mounts used by app containers
             for cid in "${app_cids[@]}"; do
               for bpath in $(sudo docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$cid" 2>/dev/null); do
                 case "$bpath" in
@@ -521,17 +606,12 @@ jobs:
               done
             done
 
-
             sudo rm -f /tmp/dokploy-backup.tar.gz
             sudo tar -czpf /tmp/dokploy-backup.tar.gz -C /tmp/backup_stage . 2>/dev/null
             sudo rm -rf /tmp/backup_stage
 
-            if ! gh release view dokploy-backup -R "$GH_REPO" >/dev/null 2>&1; then
-              gh release create dokploy-backup -R "$GH_REPO" --title "Dokploy Auto Backup" --notes "Automated Dokploy & app state backup"
-            fi
-            gh release upload dokploy-backup /tmp/dokploy-backup.tar.gz -R "$GH_REPO" --clobber
+            python3 /tmp/gh_release_sync.py upload /tmp/dokploy-backup.tar.gz
             sudo rm -f /tmp/dokploy-backup.tar.gz
-            echo "[SYNC-BACKUP] Universal snapshot uploaded to $GH_REPO!"
           }
 
           DURATION="$DURATION_INPUT"
@@ -627,8 +707,5 @@ jobs:
           sudo rm -f /tmp/dokploy-backup.tar.gz
           sudo tar -czpf /tmp/dokploy-backup.tar.gz -C /tmp/backup_stage . 2>/dev/null
           sudo rm -rf /tmp/backup_stage
-          if ! gh release view dokploy-backup -R "$GH_REPO" >/dev/null 2>&1; then
-            gh release create dokploy-backup -R "$GH_REPO" --title "Dokploy Auto Backup" --notes "Automated Dokploy & app state backup"
-          fi
-          gh release upload dokploy-backup /tmp/dokploy-backup.tar.gz -R "$GH_REPO" --clobber || true
+          python3 /tmp/gh_release_sync.py upload /tmp/dokploy-backup.tar.gz || true
           sudo rm -f /tmp/dokploy-backup.tar.gz
