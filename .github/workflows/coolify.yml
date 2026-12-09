@@ -1,0 +1,962 @@
+name: Self-Hosted Coolify (Cloudflare Auto-Router + Realtime Enterprise Sync)
+
+on:
+  workflow_dispatch:
+    inputs:
+      coolify_version:
+        description: "Coolify version ('latest' or specific tag e.g. '4.0.0-beta.420')"
+        required: true
+        default: 'latest'
+        type: string
+      duration_minutes:
+        description: 'Session duration in minutes (max 350 due to GitHub 6h job limit)'
+        required: true
+        default: '330'
+        type: string
+      free_disk_space:
+        description: 'Remove unused runner SDKs (.NET, Android, Haskell) to free ~25GB for builds'
+        required: true
+        default: true
+        type: boolean
+      domain:
+        description: 'Your Cloudflare root domain (e.g. metahawladar.dpdns.org)'
+        required: true
+        default: 'metahawladar.dpdns.org'
+        type: string
+      panel_subdomain:
+        description: 'Subdomain routed to Coolify dashboard (port 8000)'
+        required: true
+        default: 'coolify'
+        type: string
+      enable_backup_sync:
+        description: 'Auto-restore, realtime add/delete sync & 5m content backup'
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  coolify:
+    name: Run Coolify + Cloudflare + Realtime Sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Free Runner Disk Space & Ensure Fast Tools (zstd)
+        run: |
+          if [ "${{ inputs.free_disk_space }}" = "true" ]; then
+            echo "Disk usage before cleanup:"
+            df -h /
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost || true
+            sudo apt-get clean
+            echo "Disk usage after cleanup:"
+            df -h /
+          fi
+          command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
+
+      - name: Prepare Network & Verify Ports
+        run: |
+          for port in 80 443 8000 6001 6002; do
+            if sudo ss -tulpn | grep -q ":${port} "; then
+              echo "Port ${port} is currently in use:"
+              sudo ss -tulpn | grep ":${port} "
+              exit 1
+            fi
+          done
+          echo "Ports 80, 443, 8000, 6001, and 6002 are available."
+
+      - name: Install Coolify
+        env:
+          COOLIFY_VER: ${{ inputs.coolify_version }}
+        run: |
+          echo "Installing Coolify (version: $COOLIFY_VER)..."
+          if [ "$COOLIFY_VER" = "latest" ]; then
+            curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash
+          else
+            curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash -s "$COOLIFY_VER"
+          fi
+
+      - name: Wait for Coolify Web Interface
+        run: |
+          echo "Waiting for Coolify on http://127.0.0.1:8000 ..."
+          for i in $(seq 1 120); do
+            if curl -fsS -o /dev/null http://127.0.0.1:8000; then
+              echo "Coolify is up and responding on port 8000!"
+              sudo docker ps --format "table {{.Names}}\t{{.Status}}"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Coolify failed to respond on port 8000 within 120 seconds."
+          sudo docker ps -a || true
+          exit 1
+
+      - name: Install GitHub Release Backup Helper (Zstd + Rolling Prev Fallback)
+        if: ${{ inputs.enable_backup_sync }}
+        run: |
+          cat << 'PYEOF' > /tmp/gh_release_sync.py
+          import json, os, subprocess, sys
+
+          def resolve_via_public_dns(host):
+              for dns in ("1.1.1.1", "8.8.8.8"):
+                  p = subprocess.run(["dig", f"@{dns}", "+short", "A", host], capture_output=True, text=True)
+                  for line in p.stdout.splitlines():
+                      line = line.strip()
+                      if line and line[0].isdigit():
+                          return line
+              return None
+
+          def curl_opts():
+              opts = []
+              for h in ("api.github.com", "uploads.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+                  ip = resolve_via_public_dns(h)
+                  if ip:
+                      opts.extend(["--resolve", f"{h}:443:{ip}"])
+              return opts
+
+          def api_req(method, url, token, data=None, file_path=None, accept="application/vnd.github+json", content_type="application/zstd"):
+              cmd = ["curl", "-fsSL", "-X", method, "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
+              cmd.extend(curl_opts())
+              if data is not None:
+                  cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(data)])
+              if file_path is not None:
+                  cmd.extend(["-H", f"Content-Type: {content_type}", "--data-binary", f"@{file_path}"])
+              cmd.append(url)
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+          def verify_archive(path):
+              if subprocess.run(["tar", "-I", "zstd -d -T0", "-tf", path], capture_output=True).returncode == 0:
+                  return True
+              if subprocess.run(["tar", "-tzf", path], capture_output=True).returncode == 0:
+                  return True
+              return False
+
+          mode = sys.argv[1]
+          repo = os.environ["GH_REPO"]
+          token = os.environ["GH_TOKEN"]
+          tag = "coolify-backup"
+          asset_zst = "coolify-backup.tar.zst"
+          prev_zst = "coolify-backup-prev.tar.zst"
+          local_file = sys.argv[2]
+
+          if mode == "download":
+              r = api_req("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}", token)
+              if r.returncode != 0:
+                  print(f"No release '{tag}' found yet in {repo}.")
+                  sys.exit(2)
+              rel = json.loads(r.stdout)
+              for candidate in (asset_zst, prev_zst):
+                  asset = next((a for a in rel.get("assets", []) if a["name"] == candidate), None)
+                  if not asset:
+                      continue
+                  cmd = ["curl", "-fsSL", "-L", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream", "-o", local_file]
+                  cmd.extend(curl_opts())
+                  cmd.append(asset["url"])
+                  dl = subprocess.run(cmd, capture_output=True, text=True)
+                  if dl.returncode == 0 and verify_archive(local_file):
+                      print(f"Downloaded & verified {candidate} ({os.path.getsize(local_file)} bytes)")
+                      sys.exit(0)
+                  print(f"[WARN] {candidate} failed integrity check, trying fallback...")
+              sys.exit(2)
+
+          elif mode == "upload":
+              if not verify_archive(local_file):
+                  print("[ERROR] Archive integrity check failed; aborting upload to protect existing backup!")
+                  sys.exit(1)
+
+              r = api_req("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}", token)
+              if r.returncode != 0:
+                  cr = api_req("POST", f"https://api.github.com/repos/{repo}/releases", token, data={"tag_name": tag, "name": "Coolify Auto Backup", "body": "Automated Coolify & universal app state backup"})
+                  if cr.returncode != 0:
+                      print(f"[ERROR] Failed to create release: {cr.stderr.strip()}")
+                      sys.exit(1)
+                  rel = json.loads(cr.stdout)
+              else:
+                  rel = json.loads(r.stdout)
+
+              cur_asset = next((a for a in rel.get("assets", []) if a["name"] == asset_zst), None)
+              prev_asset = next((a for a in rel.get("assets", []) if a["name"] == prev_zst), None)
+              if cur_asset:
+                  if prev_asset:
+                      api_req("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{prev_asset['id']}", token)
+                  api_req("PATCH", f"https://api.github.com/repos/{repo}/releases/assets/{cur_asset['id']}", token, data={"name": prev_zst, "label": prev_zst})
+
+              up_url = f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets?name={asset_zst}"
+              up = api_req("POST", up_url, token, file_path=local_file, content_type="application/zstd")
+              if up.returncode != 0:
+                  print(f"[ERROR] Backup upload failed: {up.stderr.strip()}")
+                  sys.exit(1)
+              print(f"[SYNC-BACKUP] Verified & uploaded {asset_zst} ({os.path.getsize(local_file)} bytes) to {repo}!")
+          PYEOF
+
+      - name: Fast Parallel Restore (Coolify & All Apps)
+        if: ${{ inputs.enable_backup_sync }}
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+        run: |
+          if [ -z "$GH_TOKEN" ] || [ -z "$GH_REPO" ]; then
+            echo "[WARN] BACKUP_GH_TOKEN or BACKUP_REPO secret is missing. Skipping restore."
+            exit 0
+          fi
+
+          t_start=$(date +%s)
+          sudo rm -rf /tmp/restore && mkdir -p /tmp/restore
+          set +e
+          python3 /tmp/gh_release_sync.py download /tmp/restore/coolify-backup.archive
+          dl_rc=$?
+          set -e
+          if [ "$dl_rc" -eq 2 ]; then
+            echo "No previous backup found in $GH_REPO (fresh run). A new backup will be created automatically."
+            exit 0
+          elif [ "$dl_rc" -ne 0 ]; then
+            echo "[ERROR] Backup download failed!"
+            exit 1
+          fi
+
+          echo "Backup found in $GH_REPO! Running fast parallel restore..."
+          sudo tar -I "zstd -d -T0" -xpf /tmp/restore/coolify-backup.archive -C /tmp/restore
+
+          # Stop Coolify control plane while keeping coolify-db running
+          sudo docker stop coolify coolify-redis coolify-realtime >/dev/null 2>&1 || true
+
+          # Restore APP_KEY from saved .env while keeping new runner's DB_PASSWORD
+          if [ -f /tmp/restore/coolify_app_key.txt ] && [ -f /data/coolify/source/.env ]; then
+            saved_key=$(cat /tmp/restore/coolify_app_key.txt)
+            if [ -n "$saved_key" ]; then
+              sudo sed -i "s|^APP_KEY=.*|APP_KEY=${saved_key}|" /data/coolify/source/.env
+              echo "[RESTORE] Coolify APP_KEY restored"
+            fi
+          fi
+
+          # Restore Coolify data directories (excluding source/.env so DB_PASSWORD stays intact)
+          if [ -d /tmp/restore/data_coolify ]; then
+            sudo rsync -a --delete --numeric-ids --exclude 'source/.env' /tmp/restore/data_coolify/ /data/coolify/
+            echo "[RESTORE] /data/coolify mirrored"
+          fi
+
+          # Restore root SSH authorized_keys so Coolify localhost SSH keeps working
+          if [ -f /tmp/restore/root_authorized_keys ]; then
+            sudo mkdir -p /root/.ssh && sudo chmod 700 /root/.ssh
+            sudo cp /tmp/restore/root_authorized_keys /root/.ssh/authorized_keys
+            sudo chmod 600 /root/.ssh/authorized_keys
+            echo "[RESTORE] /root/.ssh/authorized_keys restored"
+          fi
+
+          if [ -d /tmp/restore/host_binds/root ]; then
+            sudo rsync -a --numeric-ids /tmp/restore/host_binds/root/ /
+            echo "[RESTORE] Custom host bind mounts restored"
+          fi
+
+          restore_one_volume() {
+            local vdir="$1"
+            local vname
+            vname=$(basename "$vdir")
+            [[ "$vname" == coolify-db* ]] && return 0
+            [[ "$vname" == coolify-redis* ]] && return 0
+
+            local label_args=()
+            if [ -f "/tmp/restore/vol_labels/${vname}.txt" ]; then
+              while IFS= read -r lbl; do
+                lbl=$(echo "$lbl" | xargs)
+                [ -n "$lbl" ] && [[ "$lbl" == *=* ]] && label_args+=(--label "$lbl")
+              done < "/tmp/restore/vol_labels/${vname}.txt"
+            fi
+            sudo docker volume rm -f "$vname" >/dev/null 2>&1 || true
+            sudo docker volume create "${label_args[@]}" "$vname" >/dev/null
+            sudo rsync -a --numeric-ids "${vdir}/" "/var/lib/docker/volumes/${vname}/"
+            echo "[RESTORE] Volume $vname ($(sudo du -sh "/var/lib/docker/volumes/${vname}/_data" 2>/dev/null | awk '{print $1}'))"
+          }
+          export -f restore_one_volume
+
+          vol_count=0
+          if [ -d /tmp/restore/docker_volumes ]; then
+            vol_count=$(find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d ! -name 'coolify-db*' ! -name 'coolify-redis*' | wc -l)
+            find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d | xargs -r -P 4 -I {} bash -c 'restore_one_volume "{}"'
+          fi
+
+          if [ -s /tmp/restore/coolify_db.sql ]; then
+            if sudo docker ps -q --filter "name=^/coolify-db$" | grep -q .; then
+              sudo docker exec -i coolify-db psql -U coolify -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'coolify' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
+              sudo docker exec -i coolify-db psql -U coolify -d coolify < /tmp/restore/coolify_db.sql >/dev/null 2>&1 || true
+              echo "[RESTORE] Coolify database restored"
+            fi
+          fi
+
+          # Start Coolify control plane & proxy
+          sudo docker start coolify-redis coolify coolify-realtime >/dev/null 2>&1 || true
+          if [ -f /data/coolify/proxy/docker-compose.yml ]; then
+            (cd /data/coolify/proxy && sudo docker compose up -d) >/dev/null 2>&1 || true
+          fi
+
+          # Start all Coolify-managed compose stacks (databases, services, applications) in parallel
+          for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
+            [ -d "$base_dir" ] || continue
+            for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+              cdir=$(dirname "$cfile")
+              stack_name=$(basename "$cdir")
+              (
+                echo "[RESTORE] Starting Coolify stack '$stack_name'..."
+                cd "$cdir" && sudo docker compose up -d
+              ) &
+            done
+          done
+          wait
+
+          # Restore anonymous volumes in parallel (stop container briefly to prevent entrypoint race)
+          anon_count=0
+          if [ -d /tmp/restore/anon_volumes ]; then
+            for cdir in /tmp/restore/anon_volumes/*; do
+              [ -d "$cdir" ] || continue
+              cname=$(basename "$cdir")
+              (
+                cid=""
+                for _ in $(seq 1 20); do
+                  cid=$(sudo docker ps -aq --filter "name=^/${cname}$" | head -n1 || true)
+                  [ -n "$cid" ] && break
+                  sleep 0.5
+                done
+                [ -z "$cid" ] && exit 0
+                sudo docker stop "$cid" >/dev/null 2>&1 || true
+                for mdir in "$cdir"/*; do
+                  [ -d "$mdir" ] || continue
+                  [ -f "$mdir/dest.txt" ] || continue
+                  dest=$(cat "$mdir/dest.txt")
+                  target_src=$(sudo docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$dest\"}}{{.Source}}{{end}}{{end}}" "$cid" 2>/dev/null || true)
+                  if [ -n "$target_src" ] && [ -d "$mdir/data" ]; then
+                    sudo rsync -a --delete --numeric-ids "$mdir/data/" "$target_src/"
+                    echo "[RESTORE] Anonymous volume for $cname:$dest ($(sudo du -sh "$target_src" 2>/dev/null | awk '{print $1}'))"
+                  fi
+                done
+                sudo docker start "$cid" >/dev/null 2>&1 || true
+              ) &
+            done
+            wait
+            anon_count=$(find /tmp/restore/anon_volumes -mindepth 2 -maxdepth 2 -type d | wc -l)
+          fi
+
+          # Restore container writable-layer diffs in parallel
+          diff_count=0
+          if [ -d /tmp/restore/container_diffs ]; then
+            for dtar in /tmp/restore/container_diffs/*.tar; do
+              [ -s "$dtar" ] || continue
+              diff_count=$((diff_count + 1))
+              (
+                cname=$(basename "$dtar" .tar)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && exit 0
+                sudo docker cp "$dtar" "${cid}:/tmp/_restore_diff.tar" 2>/dev/null && \
+                sudo docker exec "$cid" sh -c 'tar -xpf /tmp/_restore_diff.tar -C / 2>/dev/null || true; rm -f /tmp/_restore_diff.tar' && \
+                echo "[RESTORE] Container writable-layer diff for $cname" || true
+              ) &
+            done
+            wait
+          fi
+
+          # Smart DB readiness polling + parallel SQL/MongoDB dump restore
+          dump_count=0
+          if [ -d /tmp/restore/app_dumps ] && [ "$(ls -A /tmp/restore/app_dumps 2>/dev/null)" ]; then
+            for dump in /tmp/restore/app_dumps/*.sql; do
+              [ -s "$dump" ] || continue
+              dump_count=$((dump_count + 1))
+              (
+                cname=$(basename "$dump" .sql)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && exit 0
+                if sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
+                  root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$root_pw" ]; then
+                    for _ in $(seq 1 25); do
+                      if sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-admin ping -uroot --silent 2>/dev/null || MYSQL_PWD='$root_pw' mysqladmin ping -uroot --silent 2>/dev/null"; then
+                        break
+                      fi
+                      sleep 1
+                    done
+                    sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" && echo "[RESTORE] MySQL/MariaDB dump -> $cname" || echo "[WARN] MySQL dump failed for $cname"
+                  fi
+                elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
+                  pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  pg_db=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_DB=' | head -n1 | cut -d= -f2- || true)
+                  [ -z "$pg_user" ] && pg_user="postgres"
+                  [ -z "$pg_db" ] && pg_db="$pg_user"
+                  for _ in $(seq 1 25); do
+                    sudo docker exec "$cid" pg_isready -U "$pg_user" >/dev/null 2>&1 && break
+                    sleep 1
+                  done
+                  sudo docker exec -i "$cid" psql -U "$pg_user" -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${pg_db}' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
+                  sudo docker exec -i "$cid" psql -U "$pg_user" -d "$pg_db" < "$dump" >/dev/null && echo "[RESTORE] Postgres dump -> $cname ($pg_db)" || echo "[WARN] Postgres dump failed for $cname"
+                fi
+              ) &
+            done
+            for mdump in /tmp/restore/app_dumps/*.mongo.archive; do
+              [ -s "$mdump" ] || continue
+              dump_count=$((dump_count + 1))
+              (
+                cname=$(basename "$mdump" .mongo.archive)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && exit 0
+                if sudo docker exec "$cid" sh -c 'command -v mongorestore >/dev/null 2>&1'; then
+                  for _ in $(seq 1 25); do
+                    sudo docker exec "$cid" sh -c 'mongosh --quiet --eval "db.runCommand({ping:1})" >/dev/null 2>&1 || mongo --quiet --eval "db.runCommand({ping:1})" >/dev/null 2>&1' && break
+                    sleep 1
+                  done
+                  sudo docker exec -i "$cid" mongorestore --drop --archive < "$mdump" >/dev/null 2>&1 && echo "[RESTORE] MongoDB dump -> $cname" || echo "[WARN] MongoDB dump failed for $cname"
+                fi
+              ) &
+            done
+            wait
+          fi
+
+          # Parallel restart of Coolify app/service stacks so restored files & DBs are cleanly loaded
+          for base_dir in /data/coolify/services /data/coolify/applications; do
+            [ -d "$base_dir" ] || continue
+            for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+              cdir=$(dirname "$cfile")
+              (cd "$cdir" && sudo docker compose restart) >/dev/null 2>&1 &
+            done
+          done
+          wait
+
+          sudo rm -rf /tmp/restore
+          t_end=$(date +%s)
+          echo "=== FAST RESTORE COMPLETE in $((t_end - t_start))s: volumes=${vol_count}, anon=${anon_count}, diffs=${diff_count}, db_dumps=${dump_count} ==="
+
+      - name: Start Cloudflare Named Tunnel, Auto-Router & Realtime + 5m Sync
+        env:
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          ROOT_DOMAIN: ${{ inputs.domain }}
+          PANEL_SUB: ${{ inputs.panel_subdomain }}
+          DURATION_INPUT: ${{ inputs.duration_minutes }}
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+        run: |
+          if [ -z "$CF_TUNNEL_TOKEN" ]; then
+            echo "ERROR: CF_TUNNEL_TOKEN secret is missing! Add it in GitHub Repo -> Settings -> Secrets -> Actions."
+            exit 1
+          fi
+
+          mkdir -p /tmp/cf_router
+
+          cat << EOF > /tmp/cf_router/nginx.conf
+          events { worker_connections 1024; }
+          http {
+            server_names_hash_bucket_size 256;
+            map \$http_upgrade \$connection_upgrade {
+              default upgrade;
+              '' close;
+            }
+            server {
+              listen 127.0.0.1:8800;
+              server_name ${PANEL_SUB}.${ROOT_DOMAIN};
+              client_max_body_size 512M;
+              location /app/ {
+                proxy_pass http://127.0.0.1:6001;
+                proxy_http_version 1.1;
+                proxy_set_header Host \$http_host;
+                proxy_set_header Upgrade \$http_upgrade;
+                proxy_set_header Connection \$connection_upgrade;
+              }
+              location /terminal/ws {
+                proxy_pass http://127.0.0.1:6002;
+                proxy_http_version 1.1;
+                proxy_set_header Host \$http_host;
+                proxy_set_header Upgrade \$http_upgrade;
+                proxy_set_header Connection \$connection_upgrade;
+              }
+              location / {
+                proxy_pass http://127.0.0.1:8000;
+                proxy_http_version 1.1;
+                proxy_set_header Host \$http_host;
+                proxy_set_header X-Real-IP \$remote_addr;
+                proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade \$http_upgrade;
+                proxy_set_header Connection \$connection_upgrade;
+              }
+            }
+            server {
+              listen 127.0.0.1:8800 default_server;
+              client_max_body_size 512M;
+              location / {
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host \$http_host;
+                proxy_set_header X-Real-IP \$remote_addr;
+                proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade \$http_upgrade;
+                proxy_set_header Connection \$connection_upgrade;
+              }
+            }
+          }
+          EOF
+
+          sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+          sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+            -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+            nginx:alpine
+
+          curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i /tmp/cloudflared.deb
+          rm -f /tmp/cloudflared.deb
+
+          start_tunnel() {
+            cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+          }
+
+          start_tunnel
+          sleep 3
+
+          PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
+          echo "=========================================================="
+          echo " COOLIFY PANEL : ${PANEL_URL}"
+          echo " AUTO-ROUTER   : https://<app>.${ROOT_DOMAIN}"
+          echo "=========================================================="
+
+          {
+            echo "## Permanent Coolify & App URLs"
+            echo ""
+            echo "| Service / App | Permanent URL | Coolify Internal Host |"
+            echo "| :--- | :--- | :--- |"
+            echo "| **Coolify Panel** | ${PANEL_URL} | \`127.0.0.1:8000\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Shared zero-freeze parallel backup script (realtime + 5m + shutdown)
+          cat << 'BKEOF' > /tmp/run_backup.sh
+          #!/usr/bin/env bash
+          set -u
+          REASON="${1:-sync}"
+          [ "${ENABLE_SYNC:-false}" = "true" ] || exit 0
+          [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ] || exit 0
+
+          exec 9>/tmp/cf_router/backup.lock
+          if [ "$REASON" = "shutdown" ]; then
+            flock 9
+          elif ! flock -n 9; then
+            touch /tmp/cf_router/rt_dirty
+            exit 0
+          fi
+
+          do_snapshot() {
+            local why="$1"
+            local t0
+            t0=$(date +%s)
+            echo "[SYNC-BACKUP:${why}] Creating zero-freeze snapshot for $GH_REPO..."
+            sudo rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/data_coolify /tmp/backup_stage/docker_volumes /tmp/backup_stage/vol_labels /tmp/backup_stage/app_dumps /tmp/backup_stage/host_binds/root /tmp/backup_stage/anon_volumes /tmp/backup_stage/container_diffs
+
+            if sudo docker ps -q --filter "name=^/coolify-db$" | grep -q .; then
+              sudo docker exec coolify-db pg_dump -U coolify -d coolify --clean --if-exists --no-owner --no-acl > /tmp/backup_stage/coolify_db.sql 2>/dev/null || true
+            fi
+
+            if [ -f /data/coolify/source/.env ]; then
+              sudo grep '^APP_KEY=' /data/coolify/source/.env | head -n1 | cut -d= -f2- > /tmp/backup_stage/coolify_app_key.txt 2>/dev/null || true
+            fi
+            if [ -f /root/.ssh/authorized_keys ]; then
+              sudo cp /root/.ssh/authorized_keys /tmp/backup_stage/root_authorized_keys 2>/dev/null || true
+            fi
+
+            local app_cids=()
+            for cid in $(sudo docker ps -q 2>/dev/null); do
+              cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
+              [ -z "$cname" ] && continue
+              case "$cname" in
+                coolify|coolify-db|coolify-redis|coolify-realtime|coolify-proxy|coolify-sentinel|cf-auto-proxy) continue ;;
+              esac
+              app_cids+=("$cid")
+
+              (
+                if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1'; then
+                  root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$root_pw" ]; then
+                    sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
+                  fi
+                elif sudo docker exec "$cid" sh -c 'command -v pg_dump >/dev/null 2>&1'; then
+                  pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  pg_db=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_DB=' | head -n1 | cut -d= -f2- || true)
+                  [ -z "$pg_user" ] && pg_user="postgres"
+                  [ -z "$pg_db" ] && pg_db="$pg_user"
+                  sudo docker exec "$cid" pg_dump -U "$pg_user" -d "$pg_db" --clean --if-exists --no-owner --no-acl > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
+                elif sudo docker exec "$cid" sh -c 'command -v mongodump >/dev/null 2>&1'; then
+                  sudo docker exec "$cid" mongodump --archive > "/tmp/backup_stage/app_dumps/${cname}.mongo.archive" 2>/dev/null || true
+                elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
+                  sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
+                fi
+
+                sudo docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{printf "%s|%s|%s\n" .Name .Destination .Source}}{{end}}{{end}}' "$cid" 2>/dev/null | while IFS='|' read -r mname mdest msrc; do
+                  [[ "$mname" =~ ^[0-9a-f]{64}$ ]] || continue
+                  [ -d "$msrc" ] || continue
+                  safe_dest=$(echo "$mdest" | tr '/' '_')
+                  sudo mkdir -p "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/data"
+                  echo "$mdest" | sudo tee "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/dest.txt" >/dev/null
+                  sudo rsync -a --numeric-ids "${msrc}/" "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/data/" 2>/dev/null || true
+                done
+
+                diff_list=$(sudo docker diff "$cid" 2>/dev/null | awk '$1=="A" || $1=="C" {print $2}' | grep -vE '^/(tmp|var/tmp|var/cache|var/log|run|proc|sys|dev)(/|$)' || true)
+                if [ -n "$diff_list" ]; then
+                  echo "$diff_list" | sudo docker exec -i "$cid" sh -c 'tar --no-recursion -cpf - -T - 2>/dev/null || true' > "/tmp/backup_stage/container_diffs/${cname}.tar" 2>/dev/null || true
+                  [ -s "/tmp/backup_stage/container_diffs/${cname}.tar" ] || sudo rm -f "/tmp/backup_stage/container_diffs/${cname}.tar"
+                fi
+              ) &
+            done
+            wait
+
+            if [ "$why" = "shutdown" ]; then
+              for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
+                [ -d "$base_dir" ] || continue
+                for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+                  cdir=$(dirname "$cfile")
+                  (cd "$cdir" && sudo docker compose stop) >/dev/null 2>&1 || true
+                done
+              done
+            fi
+
+            sync
+            sudo rsync -a --numeric-ids --exclude 'source/.env' /data/coolify/ /tmp/backup_stage/data_coolify/ 2>/dev/null || true
+
+            for vdir in /var/lib/docker/volumes/*; do
+              [ -d "$vdir" ] || continue
+              vname=$(basename "$vdir")
+              [[ "$vname" == coolify-db* ]] && continue
+              [[ "$vname" == coolify-redis* ]] && continue
+              [[ "$vname" == "metadata.db" ]] && continue
+              [[ "$vname" =~ ^[0-9a-f]{64}$ ]] && continue
+              (
+                sudo docker volume inspect --format '{{range $k, $v := .Labels}}{{println $k "=" $v}}{{end}}' "$vname" 2>/dev/null | sed 's/ = /=/' > "/tmp/backup_stage/vol_labels/${vname}.txt" || true
+                sudo rsync -a --numeric-ids "${vdir}/" "/tmp/backup_stage/docker_volumes/${vname}/" 2>/dev/null || true
+              ) &
+            done
+            wait
+
+            for cid in "${app_cids[@]+"${app_cids[@]}"}"; do
+              for bpath in $(sudo docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$cid" 2>/dev/null); do
+                case "$bpath" in
+                  ""|/data/coolify*|/var/run/docker.sock|/sys*|/proc*|/dev*|/tmp*) continue ;;
+                esac
+                [ -e "$bpath" ] || continue
+                sudo mkdir -p "/tmp/backup_stage/host_binds/root$(dirname "$bpath")"
+                sudo rsync -a --numeric-ids "$bpath" "/tmp/backup_stage/host_binds/root$(dirname "$bpath")/" 2>/dev/null || true
+              done
+            done
+
+            sudo rm -f /tmp/coolify-backup.tar.zst
+            sudo tar -I "zstd -T0 -3" -cpf /tmp/coolify-backup.tar.zst -C /tmp/backup_stage . 2>/dev/null
+            sudo rm -rf /tmp/backup_stage
+
+            python3 /tmp/gh_release_sync.py upload /tmp/coolify-backup.tar.zst
+            sudo rm -f /tmp/coolify-backup.tar.zst
+            local t1
+            t1=$(date +%s)
+            echo "[SYNC-BACKUP:${why}] Done in $((t1 - t0))s."
+          }
+
+          do_snapshot "$REASON"
+          if [ -f /tmp/cf_router/rt_dirty ]; then
+            rm -f /tmp/cf_router/rt_dirty
+            do_snapshot "realtime-queued"
+          fi
+          BKEOF
+          chmod +x /tmp/run_backup.sh
+
+          discover_app_hosts() {
+            {
+              sudo grep -rhoE 'Host\(`[^`]+`\)' /data/coolify/proxy/dynamic/ 2>/dev/null || true
+              sudo docker ps -q 2>/dev/null | xargs -r sudo docker inspect --format '{{json .Config.Labels}}' 2>/dev/null | grep -oE 'Host\(`[^`]+`\)' || true
+            } | sed -E 's/Host\(`([^`]+)`\)/\1/' | grep -E '\.' | grep -vE "^(localhost|127\.0\.0\.1|.*\.localhost|${PANEL_SUB}\.${ROOT_DOMAIN})$" | sort -u || true
+          }
+
+          sync_app_routes() {
+            local hosts
+            hosts=$(discover_app_hosts)
+            local hosts_hash
+            hosts_hash=$(echo "$hosts" | sha256sum | awk '{print $1}')
+            if [ -f /tmp/cf_router/last_hash ] && [ "$(cat /tmp/cf_router/last_hash)" = "$hosts_hash" ]; then
+              return 0
+            fi
+
+            python3 - "$hosts" "$ROOT_DOMAIN" "$PANEL_SUB" << 'PYEOF'
+          import re, sys
+
+          hosts = [h.strip() for h in sys.argv[1].splitlines() if h.strip()]
+          root_domain = sys.argv[2].strip().lower()
+          panel_sub = sys.argv[3].strip().lower()
+
+          used_subs = {panel_sub}
+          mappings = []
+
+          for h in hosts:
+              hl = h.lower()
+              if hl.endswith('.' + root_domain):
+                  sub = hl[:-(len(root_domain) + 1)]
+                  used_subs.add(sub)
+                  mappings.append((h, hl, False))
+              else:
+                  raw_label = re.sub(r'[^a-z0-9-]', '-', hl.split('.')[0]).strip('-')
+                  raw_label = re.sub(r'(?:-[0-9a-f]{4,})?(?:-\d{1,3}){4}$', '', raw_label).strip('-')
+                  parts = raw_label.split('-')
+                  if len(parts) == 2 and parts[0] == parts[1]:
+                      raw_label = parts[0]
+                  base = raw_label or 'app'
+                  sub = base
+                  idx = 2
+                  while sub in used_subs:
+                      sub = f"{base}-{idx}"
+                      idx += 1
+                  used_subs.add(sub)
+                  public_host = f"{sub}.{root_domain}"
+                  mappings.append((h, public_host, True))
+
+          with open('/tmp/cf_router/app_map.txt', 'w', encoding='utf-8') as f:
+              for orig, pub, _ in mappings:
+                  f.write(f"{orig}\t{pub}\n")
+
+          servers = [f"""
+            server {{
+              listen 127.0.0.1:8800;
+              server_name {panel_sub}.{root_domain};
+              client_max_body_size 512M;
+              location /app/ {{
+                proxy_pass http://127.0.0.1:6001;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+              location /terminal/ws {{
+                proxy_pass http://127.0.0.1:6002;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+              location / {{
+                proxy_pass http://127.0.0.1:8000;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}"""]
+
+          for orig, pub, needs_alias in mappings:
+              if needs_alias:
+                  servers.append(f"""
+            server {{
+              listen 127.0.0.1:8800;
+              server_name {pub};
+              client_max_body_size 512M;
+              location / {{
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host {orig};
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}""")
+
+          nginx_conf = f"""events {{ worker_connections 1024; }}
+          http {{
+            server_names_hash_bucket_size 256;
+            map $http_upgrade $connection_upgrade {{
+              default upgrade;
+              '' close;
+            }}
+            {"".join(servers)}
+            server {{
+              listen 127.0.0.1:8800 default_server;
+              client_max_body_size 512M;
+              location / {{
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}
+          }}
+          """
+          with open('/tmp/cf_router/nginx.conf', 'w', encoding='utf-8') as f:
+              f.write(nginx_conf)
+          PYEOF
+
+            if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
+              sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1
+              echo "$hosts_hash" > /tmp/cf_router/last_hash
+
+              while IFS=$'\t' read -r orig pub; do
+                [ -z "$orig" ] && continue
+                local url="https://${pub}"
+                if ! grep -q "| ${url} |" "$GITHUB_STEP_SUMMARY" 2>/dev/null; then
+                  echo "=========================================================="
+                  echo " APP AUTO-LINKED!"
+                  echo " Public URL   : ${url}"
+                  echo " Coolify Host : ${orig}"
+                  echo "=========================================================="
+                  echo "| \`${pub%%.*}\` | ${url} | \`${orig}\` |" >> "$GITHUB_STEP_SUMMARY"
+                fi
+              done < /tmp/cf_router/app_map.txt
+            else
+              echo "[ERROR] Nginx config test failed!"
+            fi
+          }
+
+          auto_patch_wordpress() {
+            for cid in $(sudo docker ps -q 2>/dev/null); do
+              if ! sudo docker exec "$cid" test -f /var/www/html/wp-config.php 2>/dev/null; then
+                continue
+              fi
+
+              local wp_host=""
+              wp_host=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null | grep '^WP_DOMAIN=' | head -n1 | cut -d= -f2- || true)
+              if [ -z "$wp_host" ]; then
+                wp_host=$(sudo docker inspect --format '{{json .Config.Labels}}' "$cid" 2>/dev/null | grep -oE 'Host\(`[^`]+`\)' | head -n1 | sed -E 's/Host\(`([^`]+)`\)/\1/' || true)
+              fi
+              [ -z "$wp_host" ] && continue
+
+              local pub_host="$wp_host"
+              if [ -f /tmp/cf_router/app_map.txt ]; then
+                local mapped
+                mapped=$(awk -F'\t' -v h="$wp_host" '$1==h {print $2; exit}' /tmp/cf_router/app_map.txt || true)
+                [ -n "$mapped" ] && pub_host="$mapped"
+              fi
+
+              local app_url="https://${pub_host}"
+              local stamp_file="/tmp/cf_router/wp_patched_${cid}"
+              if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$app_url" ] && sudo docker exec "$cid" grep -q "HTTP_HOST.*${pub_host}" /var/www/html/wp-config.php 2>/dev/null; then
+                continue
+              fi
+
+              local tmp_cfg="/tmp/cf_router/wp_cfg_${cid}.php"
+              if sudo docker cp "${cid}:/var/www/html/wp-config.php" "$tmp_cfg" 2>/dev/null; then
+                sudo chown "$(id -u):$(id -g)" "$tmp_cfg"
+                sudo chmod 644 "$tmp_cfg"
+                python3 - "$tmp_cfg" "$app_url" "$pub_host" << 'PYEOF'
+          import re, sys
+          path, url, host = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(path, 'r', encoding='utf-8') as f:
+              content = f.read()
+          content = re.sub(
+              r"\n?// AUTO_CF_HTTPS_FIX_START.*?// AUTO_CF_HTTPS_FIX_END\n?",
+              "\n",
+              content,
+              flags=re.DOTALL,
+          )
+          inject = (
+              "\n// AUTO_CF_HTTPS_FIX_START\n"
+              "$_SERVER['HTTPS'] = 'on';\n"
+              f"$_SERVER['HTTP_HOST'] = '{host}';\n"
+              f"if (!defined('WP_HOME')) define('WP_HOME', '{url}');\n"
+              f"if (!defined('WP_SITEURL')) define('WP_SITEURL', '{url}');\n"
+              "// AUTO_CF_HTTPS_FIX_END\n"
+          )
+          if content.startswith('<?php'):
+              content = '<?php' + inject + content[5:]
+          else:
+              content = '<?php' + inject + '?>\n' + content
+          with open(path, 'w', encoding='utf-8') as f:
+              f.write(content)
+          PYEOF
+                sudo docker cp "$tmp_cfg" "${cid}:/var/www/html/wp-config.php"
+                sudo docker exec "$cid" chown www-data:www-data /var/www/html/wp-config.php 2>/dev/null || true
+                echo "$app_url" > "$stamp_file"
+                echo "[AUTO-WP-FIX] Patched HTTPS, HTTP_HOST & WP_HOME/WP_SITEURL ($app_url) in container $cid"
+                rm -f "$tmp_cfg"
+              fi
+            done
+          }
+
+          get_struct_hash() {
+            {
+              sudo docker ps -a --format '{{.Names}}:{{.State}}' 2>/dev/null | sort
+              sudo docker volume ls -q 2>/dev/null | sort
+              sudo find /data/coolify/databases /data/coolify/services /data/coolify/applications -maxdepth 3 -name "docker-compose.yml" 2>/dev/null | sort
+              sudo stat -c '%n:%Y' /var/lib/docker/volumes/*/_data/wp-content/themes /var/lib/docker/volumes/*/_data/wp-content/plugins 2>/dev/null | sort
+            } | sha256sum | awk '{print $1}'
+          }
+
+          if [ "$ENABLE_SYNC" = "true" ]; then
+            get_struct_hash > /tmp/cf_router/last_struct_hash
+            (
+              sudo docker events --filter 'type=container' --filter 'type=volume' --format '{{.Type}}|{{.Action}}|{{.Actor.Attributes.name}}' 2>/dev/null | while IFS='|' read -r etype eact ename; do
+                case "$eact" in
+                  create|start|destroy|die|remove)
+                    [[ "$ename" == "cf-auto-proxy" ]] && continue
+                    date +%s > /tmp/cf_router/rt_pending
+                    echo "[REALTIME-WATCH] Detected ${etype}:${eact} (${ename:-unnamed})"
+                    ;;
+                esac
+              done
+            ) &
+          fi
+
+          DURATION="$DURATION_INPUT"
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -gt 350 ]; then
+            DURATION=350
+          fi
+          TOTAL_SECONDS=$((DURATION * 60))
+          ELAPSED=0
+
+          echo "Watchdog active for ${DURATION} minutes (Realtime Add/Delete Sync + 5m Content Sync)..."
+          while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
+            sleep 3
+            ELAPSED=$((ELAPSED + 3))
+
+            CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
+            if [ -z "$CF_PID" ] || ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "[WARN] cloudflared exited; restarting..."
+              start_tunnel
+            fi
+
+            sync_app_routes || true
+            auto_patch_wordpress || true
+
+            if [ "$ENABLE_SYNC" = "true" ]; then
+              cur_struct=$(get_struct_hash)
+              if [ -f /tmp/cf_router/last_struct_hash ] && [ "$cur_struct" != "$(cat /tmp/cf_router/last_struct_hash)" ]; then
+                echo "$cur_struct" > /tmp/cf_router/last_struct_hash
+                date +%s > /tmp/cf_router/rt_pending
+              fi
+
+              if [ -f /tmp/cf_router/rt_pending ]; then
+                now_ts=$(date +%s)
+                pend_ts=$(cat /tmp/cf_router/rt_pending 2>/dev/null || echo "$now_ts")
+                if [ $((now_ts - pend_ts)) -ge 8 ]; then
+                  rm -f /tmp/cf_router/rt_pending
+                  echo "[REALTIME-SYNC] App/DB add or delete settled — syncing snapshot immediately..."
+                  /tmp/run_backup.sh "realtime" &
+                fi
+              fi
+
+              if [ $((ELAPSED % 300)) -eq 0 ]; then
+                echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing periodic content backup to $GH_REPO..."
+                /tmp/run_backup.sh "5m-periodic" &
+              fi
+            fi
+          done
+          echo "Requested duration (${DURATION}m) reached. Shutting down."
+
+      - name: Final Backup Before Shutdown (to Private Repo)
+        if: ${{ always() && inputs.enable_backup_sync }}
+        env:
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+        run: |
+          if [ -z "$GH_TOKEN" ] || [ -z "$GH_REPO" ]; then
+            echo "[WARN] BACKUP_GH_TOKEN or BACKUP_REPO secret is missing. Skipping final backup."
+            exit 0
+          fi
+          if [ -x /tmp/run_backup.sh ]; then
+            /tmp/run_backup.sh "shutdown" || true
+          else
+            echo "[WARN] Backup script not initialized (failed before watchdog)."
+          fi
