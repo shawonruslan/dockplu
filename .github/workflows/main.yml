@@ -1,4 +1,4 @@
-name: Self-Hosted Dokploy (Cloudflare Auto-Router + Realtime Enterprise Sync)
+name: Self-Hosted Dokploy (Turbo <4m Restore + Cloudflare Auto-Router + Realtime Sync)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ on:
         default: '330'
         type: string
       free_disk_space:
-        description: 'Remove unused runner SDKs (.NET, Android, Haskell) to free ~25GB for builds'
+        description: 'Remove unused runner SDKs in background to free ~25GB without slowing boot'
         required: true
         default: true
         type: boolean
@@ -29,32 +29,27 @@ on:
         default: 'dokploy'
         type: string
       enable_backup_sync:
-        description: 'Auto-restore, realtime add/delete sync & 5m content backup'
+        description: 'Turbo auto-restore, realtime add/delete sync & 5m content backup'
         required: true
         default: true
         type: boolean
 
 jobs:
   dokploy:
-    name: Run Dokploy + Cloudflare + Realtime Sync
+    name: Run Dokploy + Cloudflare + Turbo Sync
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
-      - name: Free Runner Disk Space & Ensure Fast Tools (zstd)
+      - name: Install Helpers & Pre-Fetch Backup + Cloudflared (Parallel Setup)
+        env:
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          FREE_DISK: ${{ inputs.free_disk_space }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
         run: |
-          if [ "${{ inputs.free_disk_space }}" = "true" ]; then
-            echo "Disk usage before cleanup:"
-            df -h /
-            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost || true
-            sudo apt-get clean
-            echo "Disk usage after cleanup:"
-            df -h /
-          fi
-          command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
+          t0=$(date +%s)
 
-      - name: Prepare Network & Verify Ports
-        run: |
           ADVERTISE_ADDR=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1)
           if [ -z "$ADVERTISE_ADDR" ]; then
             ADVERTISE_ADDR=$(hostname -I | awk '{print $1}')
@@ -69,39 +64,7 @@ jobs:
               exit 1
             fi
           done
-          echo "Ports 80, 443, and 3000 are available."
 
-      - name: Install Dokploy
-        env:
-          DOKPLOY_VER: ${{ inputs.dokploy_version }}
-        run: |
-          echo "Installing Dokploy (version: $DOKPLOY_VER) with ADVERTISE_ADDR=$ADVERTISE_ADDR..."
-
-          if [ "$DOKPLOY_VER" = "latest" ] || [ "$DOKPLOY_VER" = "canary" ]; then
-            curl -sSL https://dokploy.com/install.sh | sudo DOKPLOY_VERSION="$DOKPLOY_VER" ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
-          else
-            curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
-          fi
-
-      - name: Wait for Dokploy Web Interface
-        run: |
-          echo "Waiting for Dokploy on http://127.0.0.1:3000 ..."
-          for i in $(seq 1 120); do
-            if curl -fsS -o /dev/null http://127.0.0.1:3000; then
-              echo "Dokploy is up and responding on port 3000!"
-              sudo docker service ls
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "Dokploy failed to respond on port 3000 within 120 seconds."
-          sudo docker service ls || true
-          sudo docker ps -a || true
-          exit 1
-
-      - name: Install GitHub Release Backup Helper (Zstd + Rolling Prev Fallback)
-        if: ${{ inputs.enable_backup_sync }}
-        run: |
           cat << 'PYEOF' > /tmp/gh_release_sync.py
           import json, os, subprocess, sys
 
@@ -123,7 +86,7 @@ jobs:
               return opts
 
           def api_req(method, url, token, data=None, file_path=None, accept="application/vnd.github+json", content_type="application/zstd"):
-              cmd = ["curl", "-fsSL", "-X", method, "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
+              cmd = ["curl", "-fsSL", "--http2", "-X", method, "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
               cmd.extend(curl_opts())
               if data is not None:
                   cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(data)])
@@ -159,7 +122,7 @@ jobs:
                   asset = next((a for a in rel.get("assets", []) if a["name"] == candidate), None)
                   if not asset:
                       continue
-                  cmd = ["curl", "-fsSL", "-L", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream", "-o", local_file]
+                  cmd = ["curl", "-fsSL", "--http2", "-L", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream", "-o", local_file]
                   cmd.extend(curl_opts())
                   cmd.append(asset["url"])
                   dl = subprocess.run(cmd, capture_output=True, text=True)
@@ -199,37 +162,112 @@ jobs:
               print(f"[SYNC-BACKUP] Verified & uploaded {asset_zst} ({os.path.getsize(local_file)} bytes) to {repo}!")
           PYEOF
 
-      - name: Fast Parallel Restore (Dokploy & All Apps)
+          # Run disk cleanup, zstd check, cloudflared download, nginx pull, and backup download ALL in parallel!
+          if [ "$FREE_DISK" = "true" ]; then
+            (sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost && sudo apt-get clean) >/dev/null 2>&1 &
+          fi
+          (command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)) &
+          (curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb && sudo dpkg -i /tmp/cloudflared.deb >/dev/null 2>&1 && rm -f /tmp/cloudflared.deb) &
+          (sudo docker pull -q nginx:alpine >/dev/null 2>&1 || true) &
+
+          if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
+            (
+              sudo rm -rf /tmp/restore && mkdir -p /tmp/restore
+              set +e
+              python3 /tmp/gh_release_sync.py download /tmp/restore/dokploy-backup.archive
+              echo $? > /tmp/restore/dl_rc
+            ) &
+          fi
+          wait
+          if [ -f /tmp/restore/dokploy-backup.archive ] && [ "$(cat /tmp/restore/dl_rc 2>/dev/null)" = "0" ]; then
+            if sudo zstd -t /tmp/restore/dokploy-backup.archive >/dev/null 2>&1; then
+              sudo tar -I "zstd -d -T0" -xpf /tmp/restore/dokploy-backup.archive -C /tmp/restore
+            else
+              sudo tar -xzpf /tmp/restore/dokploy-backup.archive -C /tmp/restore
+            fi
+            sudo rm -f /tmp/restore/dokploy-backup.archive
+            echo "[PRE-FETCH] Backup downloaded & extracted in $(($(date +%s) - t0))s!"
+          fi
+          echo "Parallel pre-setup completed in $(($(date +%s) - t0))s."
+
+      - name: Install Dokploy & Start Tunnel Early
+        env:
+          DOKPLOY_VER: ${{ inputs.dokploy_version }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+        run: |
+          t0=$(date +%s)
+          if [ -z "$CF_TUNNEL_TOKEN" ]; then
+            echo "ERROR: CF_TUNNEL_TOKEN secret is missing! Add it in GitHub Repo -> Settings -> Secrets -> Actions."
+            exit 1
+          fi
+
+          mkdir -p /tmp/cf_router
+          cat << 'EOF' > /tmp/cf_router/nginx.conf
+          events { worker_connections 1024; }
+          http {
+            server_names_hash_bucket_size 256;
+            map $http_upgrade $connection_upgrade {
+              default upgrade;
+              '' close;
+            }
+            server {
+              listen 127.0.0.1:8800 default_server;
+              client_max_body_size 512M;
+              location / {
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }
+            }
+          }
+          EOF
+
+          sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+          sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+            -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+            nginx:alpine >/dev/null
+          nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+          echo $! > /tmp/cf_router/cloudflared.pid
+
+          echo "Installing Dokploy (version: $DOKPLOY_VER) with ADVERTISE_ADDR=$ADVERTISE_ADDR..."
+          if [ "$DOKPLOY_VER" = "latest" ] || [ "$DOKPLOY_VER" = "canary" ]; then
+            curl -sSL https://dokploy.com/install.sh | sudo DOKPLOY_VERSION="$DOKPLOY_VER" ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
+          else
+            curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
+          fi
+
+          # Wait only for dokploy-postgres to be ready so restore starts immediately
+          for i in $(seq 1 60); do
+            PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+            if [ -n "$PG_CID" ] && sudo docker exec "$PG_CID" pg_isready -U dokploy >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          echo "Dokploy installed & DB ready in $(($(date +%s) - t0))s."
+
+      - name: Turbo Parallel Restore (<4m Target)
         if: ${{ inputs.enable_backup_sync }}
         env:
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
         run: |
-          if [ -z "$GH_TOKEN" ] || [ -z "$GH_REPO" ]; then
-            echo "[WARN] BACKUP_GH_TOKEN or BACKUP_REPO secret is missing. Skipping restore."
+          if [ ! -d /tmp/restore/etc_dokploy ] && [ ! -s /tmp/restore/dokploy_db.sql ]; then
+            echo "No previous backup found in $GH_REPO (fresh run). Waiting for Dokploy UI..."
+            for i in $(seq 1 60); do
+              curl -fsS -o /dev/null http://127.0.0.1:3000 && break
+              sleep 1
+            done
             exit 0
           fi
 
           t_start=$(date +%s)
-          sudo rm -rf /tmp/restore && mkdir -p /tmp/restore
-          set +e
-          python3 /tmp/gh_release_sync.py download /tmp/restore/dokploy-backup.archive
-          dl_rc=$?
-          set -e
-          if [ "$dl_rc" -eq 2 ]; then
-            echo "No previous backup found in $GH_REPO (fresh run). A new backup will be created automatically."
-            exit 0
-          elif [ "$dl_rc" -ne 0 ]; then
-            echo "[ERROR] Backup download failed!"
-            exit 1
-          fi
-
-          echo "Backup found in $GH_REPO! Running fast parallel restore..."
-          if sudo zstd -t /tmp/restore/dokploy-backup.archive >/dev/null 2>&1; then
-            sudo tar -I "zstd -d -T0" -xpf /tmp/restore/dokploy-backup.archive -C /tmp/restore
-          else
-            sudo tar -xzpf /tmp/restore/dokploy-backup.archive -C /tmp/restore
-          fi
+          echo "Running Turbo Parallel Restore..."
 
           sudo docker service scale dokploy=0 >/dev/null 2>&1 || true
           for _ in $(seq 1 12); do
@@ -241,11 +279,30 @@ jobs:
             sudo rsync -a --delete --numeric-ids /tmp/restore/etc_dokploy/ /etc/dokploy/
             echo "[RESTORE] /etc/dokploy mirrored"
           fi
-
           if [ -d /tmp/restore/host_binds/root ]; then
             sudo rsync -a --numeric-ids /tmp/restore/host_binds/root/ /
-            echo "[RESTORE] Custom host bind mounts restored"
           fi
+
+          # Pre-pull all compose app images IN PARALLEL with volume + DB restore!
+          if [ -d /etc/dokploy/compose ]; then
+            for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
+              cdir=$(dirname "$cfile")
+              proj_name=$(basename "$(dirname "$cdir")")
+              (cd "$cdir" && sudo docker compose -p "$proj_name" pull -q >/dev/null 2>&1 || true) &
+            done
+          fi
+
+          # Restore Dokploy DB in parallel with 8-worker Docker volume restore
+          (
+            if [ -s /tmp/restore/dokploy_db.sql ]; then
+              PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+              if [ -n "$PG_CID" ]; then
+                sudo docker exec -i "$PG_CID" psql -U dokploy -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'dokploy' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
+                sudo docker exec -i "$PG_CID" psql -U dokploy -d dokploy < /tmp/restore/dokploy_db.sql >/dev/null 2>&1 || true
+                echo "[RESTORE] Dokploy database restored"
+              fi
+            fi
+          ) &
 
           restore_one_volume() {
             local vdir="$1"
@@ -270,28 +327,20 @@ jobs:
           vol_count=0
           if [ -d /tmp/restore/docker_volumes ]; then
             vol_count=$(find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d ! -name 'dokploy-postgres*' | wc -l)
-            find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d | xargs -r -P 4 -I {} bash -c 'restore_one_volume "{}"'
+            find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d | xargs -r -P 8 -I {} bash -c 'restore_one_volume "{}"'
           fi
-
-          if [ -s /tmp/restore/dokploy_db.sql ]; then
-            PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
-            if [ -n "$PG_CID" ]; then
-              sudo docker exec -i "$PG_CID" psql -U dokploy -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'dokploy' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
-              sudo docker exec -i "$PG_CID" psql -U dokploy -d dokploy < /tmp/restore/dokploy_db.sql >/dev/null 2>&1 || true
-              echo "[RESTORE] Dokploy database restored"
-            fi
-          fi
+          wait
 
           sudo docker service scale dokploy=1 >/dev/null 2>&1 || true
 
-          # Start all compose apps in parallel
+          # Start all compose apps in parallel (images already pulled!)
           if [ -d /etc/dokploy/compose ]; then
             for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
               cdir=$(dirname "$cfile")
               proj_name=$(basename "$(dirname "$cdir")")
               (
                 echo "[RESTORE] Starting compose app '$proj_name'..."
-                cd "$cdir" && sudo docker compose -p "$proj_name" up -d
+                cd "$cdir" && sudo docker compose -p "$proj_name" up -d >/dev/null || true
               ) &
             done
             wait
@@ -329,7 +378,7 @@ jobs:
             anon_count=$(find /tmp/restore/anon_volumes -mindepth 2 -maxdepth 2 -type d | wc -l)
           fi
 
-          # Restore container writable-layer diffs in parallel (full diff, no 500-line cap)
+          # Restore container writable-layer diffs in parallel
           diff_count=0
           if [ -d /tmp/restore/container_diffs ]; then
             for dtar in /tmp/restore/container_diffs/*.tar; do
@@ -341,7 +390,7 @@ jobs:
                 [ -z "$cid" ] && exit 0
                 sudo docker cp "$dtar" "${cid}:/tmp/_restore_diff.tar" 2>/dev/null && \
                 sudo docker exec "$cid" sh -c 'tar -xpf /tmp/_restore_diff.tar -C / 2>/dev/null || true; rm -f /tmp/_restore_diff.tar' && \
-                echo "[RESTORE] Container writable-layer diff for $cname" || true
+                echo "[RESTORE] Container diff for $cname" || true
               ) &
             done
             wait
@@ -364,21 +413,18 @@ jobs:
                       if sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-admin ping -uroot --silent 2>/dev/null || MYSQL_PWD='$root_pw' mysqladmin ping -uroot --silent 2>/dev/null"; then
                         break
                       fi
-                      sleep 1
+                      sleep 0.5
                     done
                     sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" && echo "[RESTORE] MySQL/MariaDB dump -> $cname" || echo "[WARN] MySQL dump failed for $cname"
                   fi
                 elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                  pg_db=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_DB=' | head -n1 | cut -d= -f2- || true)
                   [ -z "$pg_user" ] && pg_user="postgres"
-                  [ -z "$pg_db" ] && pg_db="$pg_user"
                   for _ in $(seq 1 25); do
                     sudo docker exec "$cid" pg_isready -U "$pg_user" >/dev/null 2>&1 && break
-                    sleep 1
+                    sleep 0.5
                   done
-                  sudo docker exec -i "$cid" psql -U "$pg_user" -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${pg_db}' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
-                  sudo docker exec -i "$cid" psql -U "$pg_user" -d "$pg_db" < "$dump" >/dev/null && echo "[RESTORE] Postgres dump -> $cname ($pg_db)" || echo "[WARN] Postgres dump failed for $cname"
+                  sudo docker exec -i "$cid" psql -U "$pg_user" -d postgres < "$dump" >/dev/null 2>&1 && echo "[RESTORE] Postgres dumpall -> $cname" || echo "[WARN] Postgres dump failed for $cname"
                 fi
               ) &
             done
@@ -392,7 +438,7 @@ jobs:
                 if sudo docker exec "$cid" sh -c 'command -v mongorestore >/dev/null 2>&1'; then
                   for _ in $(seq 1 25); do
                     sudo docker exec "$cid" sh -c 'mongosh --quiet --eval "db.runCommand({ping:1})" >/dev/null 2>&1 || mongo --quiet --eval "db.runCommand({ping:1})" >/dev/null 2>&1' && break
-                    sleep 1
+                    sleep 0.5
                   done
                   sudo docker exec -i "$cid" mongorestore --drop --archive < "$mdump" >/dev/null 2>&1 && echo "[RESTORE] MongoDB dump -> $cname" || echo "[WARN] MongoDB dump failed for $cname"
                 fi
@@ -401,7 +447,7 @@ jobs:
             wait
           fi
 
-          # Parallel restart of compose apps so restored files & DBs are cleanly loaded
+          # Parallel restart of compose apps
           if [ -d /etc/dokploy/compose ]; then
             for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
               cdir=$(dirname "$cfile")
@@ -413,9 +459,9 @@ jobs:
 
           sudo rm -rf /tmp/restore
           t_end=$(date +%s)
-          echo "=== FAST RESTORE COMPLETE in $((t_end - t_start))s: volumes=${vol_count}, anon=${anon_count}, diffs=${diff_count}, db_dumps=${dump_count} ==="
+          echo "=== TURBO RESTORE COMPLETE in $((t_end - t_start))s: volumes=${vol_count}, anon=${anon_count}, diffs=${diff_count}, db_dumps=${dump_count} ==="
 
-      - name: Start Cloudflare Named Tunnel, Auto-Router & Realtime + 5m Sync
+      - name: Run Auto-Router, WordPress Patcher & Realtime Sync Watchdog
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           ROOT_DOMAIN: ${{ inputs.domain }}
@@ -425,55 +471,6 @@ jobs:
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
         run: |
-          if [ -z "$CF_TUNNEL_TOKEN" ]; then
-            echo "ERROR: CF_TUNNEL_TOKEN secret is missing! Add it in GitHub Repo -> Settings -> Secrets -> Actions."
-            exit 1
-          fi
-
-          mkdir -p /tmp/cf_router
-
-          cat << 'EOF' > /tmp/cf_router/nginx.conf
-          events { worker_connections 1024; }
-          http {
-            server_names_hash_bucket_size 256;
-            map $http_upgrade $connection_upgrade {
-              default upgrade;
-              '' close;
-            }
-            server {
-              listen 127.0.0.1:8800 default_server;
-              client_max_body_size 512M;
-              location / {
-                proxy_pass http://127.0.0.1:80;
-                proxy_http_version 1.1;
-                proxy_set_header Host $http_host;
-                proxy_set_header X-Real-IP $remote_addr;
-                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                proxy_set_header X-Forwarded-Proto https;
-                proxy_set_header Upgrade $http_upgrade;
-                proxy_set_header Connection $connection_upgrade;
-              }
-            }
-          }
-          EOF
-
-          sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
-          sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
-            -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
-            nginx:alpine
-
-          curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-          sudo dpkg -i /tmp/cloudflared.deb
-          rm -f /tmp/cloudflared.deb
-
-          start_tunnel() {
-            cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
-            echo $! > /tmp/cf_router/cloudflared.pid
-          }
-
-          start_tunnel
-          sleep 3
-
           PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
           echo "=========================================================="
           echo " DOKPLOY PANEL : ${PANEL_URL}"
@@ -488,7 +485,12 @@ jobs:
             echo "| **Dokploy Panel** | ${PANEL_URL} | \`127.0.0.1:3000\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Shared zero-freeze parallel backup script (used by realtime sync, 5m sync, and shutdown)
+          start_tunnel() {
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+          }
+
+          # Shared turbo zero-freeze parallel backup script (realtime + 5m + shutdown)
           cat << 'BKEOF' > /tmp/run_backup.sh
           #!/usr/bin/env bash
           set -u
@@ -530,12 +532,10 @@ jobs:
                   if [ -n "$root_pw" ]; then
                     sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
                   fi
-                elif sudo docker exec "$cid" sh -c 'command -v pg_dump >/dev/null 2>&1'; then
+                elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1'; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                  pg_db=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_DB=' | head -n1 | cut -d= -f2- || true)
                   [ -z "$pg_user" ] && pg_user="postgres"
-                  [ -z "$pg_db" ] && pg_db="$pg_user"
-                  sudo docker exec "$cid" pg_dump -U "$pg_user" -d "$pg_db" --clean --if-exists --no-owner --no-acl > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
+                  sudo docker exec "$cid" pg_dumpall -U "$pg_user" --clean --if-exists > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
                 elif sudo docker exec "$cid" sh -c 'command -v mongodump >/dev/null 2>&1'; then
                   sudo docker exec "$cid" mongodump --archive > "/tmp/backup_stage/app_dumps/${cname}.mongo.archive" 2>/dev/null || true
                 elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
@@ -595,8 +595,9 @@ jobs:
               done
             done
 
+            echo "[SYNC-BACKUP:${why}] Staged: apps=${#app_cids[@]}, dokploy_db=$(wc -c < /tmp/backup_stage/dokploy_db.sql 2>/dev/null || echo 0)B, vols=$(ls -1 /tmp/backup_stage/docker_volumes 2>/dev/null | wc -l), dumps=$(ls -1 /tmp/backup_stage/app_dumps 2>/dev/null | wc -l), anon=$(ls -1 /tmp/backup_stage/anon_volumes 2>/dev/null | wc -l)"
             sudo rm -f /tmp/dokploy-backup.tar.zst
-            sudo tar -I "zstd -T0 -3" -cpf /tmp/dokploy-backup.tar.zst -C /tmp/backup_stage . 2>/dev/null
+            sudo tar -I "zstd -T0 -1" -cpf /tmp/dokploy-backup.tar.zst -C /tmp/backup_stage . 2>/dev/null
             sudo rm -rf /tmp/backup_stage
 
             python3 /tmp/gh_release_sync.py upload /tmp/dokploy-backup.tar.zst
@@ -642,17 +643,20 @@ jobs:
 
           for h in hosts:
               hl = h.lower()
-              if hl.endswith('.' + root_domain):
+              first_lbl = re.sub(r'[^a-z0-9-]', '-', hl.split('.')[0]).strip('-')
+              clean_lbl = re.sub(r'-[a-z0-9]{16,}$', '', first_lbl).strip('-')
+              clean_lbl = re.sub(r'(?:-[0-9a-f]{4,})?(?:-\d{1,3}){4}$', '', clean_lbl).strip('-')
+              parts = clean_lbl.split('-')
+              if len(parts) == 2 and parts[0] == parts[1]:
+                  clean_lbl = parts[0]
+              has_random_id = (clean_lbl != first_lbl and len(clean_lbl) >= 2)
+
+              if hl.endswith('.' + root_domain) and not has_random_id:
                   sub = hl[:-(len(root_domain) + 1)]
                   used_subs.add(sub)
                   mappings.append((h, hl, False))
               else:
-                  raw_label = re.sub(r'[^a-z0-9-]', '-', hl.split('.')[0]).strip('-')
-                  raw_label = re.sub(r'(?:-[0-9a-f]{4,})?(?:-\d{1,3}){4}$', '', raw_label).strip('-')
-                  parts = raw_label.split('-')
-                  if len(parts) == 2 and parts[0] == parts[1]:
-                      raw_label = parts[0]
-                  base = raw_label or 'app'
+                  base = clean_lbl or 'app'
                   sub = base
                   idx = 2
                   while sub in used_subs:
@@ -757,7 +761,7 @@ jobs:
 
               local app_url="https://${pub_host}"
               local stamp_file="/tmp/cf_router/wp_patched_${cid}"
-              if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$app_url" ]; then
+              if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$app_url" ] && sudo docker exec "$cid" grep -q "HTTP_HOST.*${pub_host}" /var/www/html/wp-config.php 2>/dev/null; then
                 continue
               fi
 
@@ -765,9 +769,9 @@ jobs:
               if sudo docker cp "${cid}:/var/www/html/wp-config.php" "$tmp_cfg" 2>/dev/null; then
                 sudo chown "$(id -u):$(id -g)" "$tmp_cfg"
                 sudo chmod 644 "$tmp_cfg"
-                python3 - "$tmp_cfg" "$app_url" << 'PYEOF'
+                python3 - "$tmp_cfg" "$app_url" "$pub_host" << 'PYEOF'
           import re, sys
-          path, url = sys.argv[1], sys.argv[2]
+          path, url, host = sys.argv[1], sys.argv[2], sys.argv[3]
           with open(path, 'r', encoding='utf-8') as f:
               content = f.read()
           content = re.sub(
@@ -779,6 +783,7 @@ jobs:
           inject = (
               "\n// AUTO_CF_HTTPS_FIX_START\n"
               "$_SERVER['HTTPS'] = 'on';\n"
+              f"$_SERVER['HTTP_HOST'] = '{host}';\n"
               f"if (!defined('WP_HOME')) define('WP_HOME', '{url}');\n"
               f"if (!defined('WP_SITEURL')) define('WP_SITEURL', '{url}');\n"
               "// AUTO_CF_HTTPS_FIX_END\n"
@@ -793,7 +798,7 @@ jobs:
                 sudo docker cp "$tmp_cfg" "${cid}:/var/www/html/wp-config.php"
                 sudo docker exec "$cid" chown www-data:www-data /var/www/html/wp-config.php 2>/dev/null || true
                 echo "$app_url" > "$stamp_file"
-                echo "[AUTO-WP-FIX] Patched HTTPS & WP_HOME/WP_SITEURL ($app_url) in container $cid"
+                echo "[AUTO-WP-FIX] Patched HTTPS, HTTP_HOST & WP_HOME/WP_SITEURL ($app_url) in container $cid"
                 rm -f "$tmp_cfg"
               fi
             done
@@ -803,12 +808,11 @@ jobs:
             {
               sudo docker ps -a --format '{{.Names}}:{{.State}}' 2>/dev/null | sort
               sudo docker volume ls -q 2>/dev/null | sort
-              sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null | sort
-              sudo stat -c '%n:%Y' /var/lib/docker/volumes/*/_data/wp-content/themes /var/lib/docker/volumes/*/_data/wp-content/plugins 2>/dev/null | sort
+              sudo find /etc/dokploy/compose -maxdepth 4 -printf '%p:%T@\n' 2>/dev/null | sort
+              sudo stat -c '%n:%Y' /var/lib/docker/volumes/*/_data /var/lib/docker/volumes/*/_data/wp-content/* /var/lib/docker/volumes/*/_data/* 2>/dev/null | sort
             } | sha256sum | awk '{print $1}'
           }
 
-          # Start real-time Docker event watcher (instant add/delete detection)
           if [ "$ENABLE_SYNC" = "true" ]; then
             get_struct_hash > /tmp/cf_router/last_struct_hash
             (
@@ -831,7 +835,7 @@ jobs:
           TOTAL_SECONDS=$((DURATION * 60))
           ELAPSED=0
 
-          echo "Watchdog active for ${DURATION} minutes (Realtime Add/Delete Sync + 5m Content Sync)..."
+          echo "Watchdog active for ${DURATION} minutes (Realtime DB/Code/File Sync + 5m Safety Sync)..."
           while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
             sleep 3
             ELAPSED=$((ELAPSED + 3))
@@ -857,13 +861,13 @@ jobs:
                 pend_ts=$(cat /tmp/cf_router/rt_pending 2>/dev/null || echo "$now_ts")
                 if [ $((now_ts - pend_ts)) -ge 8 ]; then
                   rm -f /tmp/cf_router/rt_pending
-                  echo "[REALTIME-SYNC] App/DB add or delete settled — syncing snapshot immediately..."
+                  echo "[REALTIME-SYNC] Change settled — syncing snapshot immediately..."
                   /tmp/run_backup.sh "realtime" &
                 fi
               fi
 
               if [ $((ELAPSED % 300)) -eq 0 ]; then
-                echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing periodic content backup to $GH_REPO..."
+                echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing safety backup to $GH_REPO..."
                 /tmp/run_backup.sh "5m-periodic" &
               fi
             fi
