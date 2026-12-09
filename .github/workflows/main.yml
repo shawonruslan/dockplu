@@ -254,10 +254,10 @@ jobs:
                 [ -z "$cid" ] && continue
                 if sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
                   root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                  [ -n "$root_pw" ] && sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
+                  [ -n "$root_pw" ] && timeout 30 sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
                 elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                  sudo docker exec -i "$cid" psql -U "${pg_user:-postgres}" -d postgres < "$dump" >/dev/null 2>&1 || true
+                  timeout 30 sudo docker exec -e PGOPTIONS="-c lock_timeout=5000" -i "$cid" psql -U "${pg_user:-postgres}" -d postgres < "$dump" >/dev/null 2>&1 || true
                 fi
               done
               sudo rm -rf /etc/dokploy/_live_dumps
@@ -271,7 +271,7 @@ jobs:
               curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
             fi
             for i in $(seq 1 90); do
-              curl -fsS -o /dev/null http://127.0.0.1:3000 && break
+              curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:3000 && break
               sleep 1
             done
           fi
