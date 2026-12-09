@@ -91,7 +91,7 @@ jobs:
               if data is not None:
                   cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(data)])
               if file_path is not None:
-                  cmd.extend(["-H", "Content-Type: application/octet-stream", "--data-binary", f"@{file_path}"])
+                  cmd.extend(["-H", "Content-Type: application/octet-stream", "-T", file_path])
               cmd.append(url)
               return subprocess.run(cmd, capture_output=True, text=True)
 
@@ -226,7 +226,7 @@ jobs:
           if [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null)" = "0" ]; then
             echo "=== FULL-ENGINE SNAPSHOT FOUND! Restoring entire /var/lib/docker + /etc/dokploy ==="
             sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
-            sudo rm -rf /var/lib/docker /etc/dokploy
+            sudo rm -rf /var/lib/docker/volumes /etc/dokploy
             cat /tmp/restore_parts/dokploy-full.tar.zst.* | sudo tar -I "zstd -d" -xpf - -C /
             sudo rm -rf /tmp/restore_parts
             sudo systemctl start containerd docker
@@ -363,13 +363,11 @@ jobs:
             sync
             sudo rm -rf /tmp/bk_parts && mkdir -p /tmp/bk_parts
             sudo tar -I "zstd -T0 -1" --warning=no-file-changed --ignore-failed-read \
-              --exclude='/var/lib/docker/swarm/*' \
-              --exclude='/var/lib/docker/tmp/*' \
-              --exclude='/var/lib/docker/buildkit/*' \
-              -cpf - /var/lib/docker /etc/dokploy 2>/dev/null | split -b 1800M - /tmp/bk_parts/dokploy-full.tar.zst.
+              -cpf - /var/lib/docker/volumes /etc/dokploy 2>/dev/null | split -b 1800M - /tmp/bk_parts/dokploy-full.tar.zst.
 
             python3 /tmp/gh_release_sync.py upload /tmp/bk_parts
             rm -rf /tmp/bk_parts
+            date +%s > /tmp/cf_router/last_bk_ts
             local t1
             t1=$(date +%s)
             echo "[SYNC-BACKUP:${why}] Full-engine snapshot uploaded in $((t1 - t0))s."
@@ -577,7 +575,7 @@ jobs:
               sudo docker ps -a --format '{{.Names}}:{{.State}}' 2>/dev/null | sort
               sudo docker volume ls -q 2>/dev/null | sort
               sudo find /etc/dokploy/compose -maxdepth 4 -printf '%p:%T@\n' 2>/dev/null | sort
-              sudo sh -c 'stat -c "%n:%Y" /var/lib/docker/volumes/*/_data /var/lib/docker/volumes/*/_data/wp-content/* /var/lib/docker/volumes/*/_data/* 2>/dev/null' | sort
+              sudo sh -c 'stat -c "%n:%Y" /var/lib/docker/volumes/*/_data/wp-content/* /var/lib/docker/volumes/*/_data/wp-content/themes/* /var/lib/docker/volumes/*/_data/wp-content/plugins/* 2>/dev/null' | sort
             } | sha256sum | awk '{print $1}'
           }
 
@@ -627,7 +625,8 @@ jobs:
               if [ -f /tmp/cf_router/rt_pending ]; then
                 now_ts=$(date +%s)
                 pend_ts=$(cat /tmp/cf_router/rt_pending 2>/dev/null || echo "$now_ts")
-                if [ $((now_ts - pend_ts)) -ge 10 ]; then
+                last_bk=$(cat /tmp/cf_router/last_bk_ts 2>/dev/null || echo 0)
+                if [ $((now_ts - pend_ts)) -ge 10 ] && [ $((now_ts - last_bk)) -ge 25 ]; then
                   rm -f /tmp/cf_router/rt_pending
                   echo "[REALTIME-SYNC] Change settled — uploading full-engine snapshot..."
                   /tmp/run_backup.sh "realtime" &
