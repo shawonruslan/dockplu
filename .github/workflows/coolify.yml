@@ -276,9 +276,17 @@ jobs:
 
           if [ -s /tmp/restore/coolify_db.sql ]; then
             if sudo docker ps -q --filter "name=^/coolify-db$" | grep -q .; then
-              sudo docker exec -i coolify-db psql -U coolify -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'coolify' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
-              sudo docker exec -i coolify-db psql -U coolify -d coolify < /tmp/restore/coolify_db.sql >/dev/null 2>&1 || true
-              echo "[RESTORE] Coolify database restored"
+              CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
+              CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              [ -z "$CDB_USER" ] && CDB_USER="coolify"
+              [ -z "$CDB_NAME" ] && CDB_NAME="coolify"
+              sudo docker exec -e PGPASSWORD="$CDB_PASS" -i coolify-db psql -U "$CDB_USER" -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${CDB_NAME}' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
+              if sudo docker exec -e PGPASSWORD="$CDB_PASS" -i coolify-db psql -U "$CDB_USER" -d "$CDB_NAME" < /tmp/restore/coolify_db.sql >/dev/null; then
+                echo "[RESTORE] Coolify database restored (${CDB_NAME})"
+              else
+                echo "[WARN] Coolify database restore had errors"
+              fi
             fi
           fi
 
@@ -289,6 +297,7 @@ jobs:
           fi
 
           # Start all Coolify-managed compose stacks (databases, services, applications) in parallel
+          sudo docker network create --attachable coolify >/dev/null 2>&1 || true
           for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
             [ -d "$base_dir" ] || continue
             for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
@@ -296,7 +305,9 @@ jobs:
               stack_name=$(basename "$cdir")
               (
                 echo "[RESTORE] Starting Coolify stack '$stack_name'..."
-                cd "$cdir" && sudo docker compose up -d
+                sudo docker network create --attachable "$stack_name" >/dev/null 2>&1 || true
+                cd "$cdir" && sudo docker compose -p "$stack_name" up -d || echo "[WARN] Failed to start stack '$stack_name'"
+                sudo docker network connect "$stack_name" coolify-proxy >/dev/null 2>&1 || true
               ) &
             done
           done
@@ -411,7 +422,8 @@ jobs:
             [ -d "$base_dir" ] || continue
             for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
               cdir=$(dirname "$cfile")
-              (cd "$cdir" && sudo docker compose restart) >/dev/null 2>&1 &
+              stack_name=$(basename "$cdir")
+              (cd "$cdir" && sudo docker compose -p "$stack_name" restart) >/dev/null 2>&1 &
             done
           done
           wait
@@ -546,7 +558,12 @@ jobs:
             sudo rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/data_coolify /tmp/backup_stage/docker_volumes /tmp/backup_stage/vol_labels /tmp/backup_stage/app_dumps /tmp/backup_stage/host_binds/root /tmp/backup_stage/anon_volumes /tmp/backup_stage/container_diffs
 
             if sudo docker ps -q --filter "name=^/coolify-db$" | grep -q .; then
-              sudo docker exec coolify-db pg_dump -U coolify -d coolify --clean --if-exists --no-owner --no-acl > /tmp/backup_stage/coolify_db.sql 2>/dev/null || true
+              CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
+              CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              [ -z "$CDB_USER" ] && CDB_USER="coolify"
+              [ -z "$CDB_NAME" ] && CDB_NAME="coolify"
+              sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_dump -U "$CDB_USER" -d "$CDB_NAME" --clean --if-exists --no-owner --no-acl > /tmp/backup_stage/coolify_db.sql || echo "[WARN] coolify-db pg_dump failed"
             fi
 
             if [ -f /data/coolify/source/.env ]; then
@@ -639,6 +656,7 @@ jobs:
               done
             done
 
+            echo "[SYNC-BACKUP:${why}] Staged: apps=${#app_cids[@]}, coolify_db=$(wc -c < /tmp/backup_stage/coolify_db.sql 2>/dev/null || echo 0)B, vols=$(ls -1 /tmp/backup_stage/docker_volumes 2>/dev/null | wc -l), dumps=$(ls -1 /tmp/backup_stage/app_dumps 2>/dev/null | wc -l), anon=$(ls -1 /tmp/backup_stage/anon_volumes 2>/dev/null | wc -l)"
             sudo rm -f /tmp/coolify-backup.tar.zst
             sudo tar -I "zstd -T0 -3" -cpf /tmp/coolify-backup.tar.zst -C /tmp/backup_stage . 2>/dev/null
             sudo rm -rf /tmp/backup_stage
