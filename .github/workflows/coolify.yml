@@ -1,4 +1,4 @@
-name: Self-Hosted Coolify (Full-Engine Snapshot + Cloudflare Auto-Router + Realtime Sync)
+name: Self-Hosted Coolify (Fast Whole-State Snapshot + Cloudflare Auto-Router + Realtime Sync)
 
 on:
   workflow_dispatch:
@@ -29,19 +29,19 @@ on:
         default: 'coolify'
         type: string
       enable_backup_sync:
-        description: 'Full /var/lib/docker + /data/coolify snapshot restore & realtime sync'
+        description: 'Whole /data/coolify + /var/lib/docker/volumes snapshot & realtime sync'
         required: true
         default: true
         type: boolean
 
 jobs:
   coolify:
-    name: Run Coolify + Cloudflare + Full-Engine Sync
+    name: Run Coolify + Cloudflare + Whole-State Sync
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
-      - name: Install Helpers & Pre-Fetch Full Snapshot (Parallel)
+      - name: Install Helpers & Pre-Fetch Snapshot (Parallel)
         env:
           ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
           FREE_DISK: ${{ inputs.free_disk_space }}
@@ -84,14 +84,15 @@ jobs:
               if data is not None:
                   cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(data)])
               if file_path is not None:
-                  cmd.extend(["-H", "Content-Type: application/octet-stream", "--data-binary", f"@{file_path}"])
+                  # Stream file with -T (zero RAM buffering, prevents out-of-memory!)
+                  cmd.extend(["-H", "Content-Type: application/octet-stream", "-T", file_path])
               cmd.append(url)
               return subprocess.run(cmd, capture_output=True, text=True)
 
           mode = sys.argv[1]
           repo = os.environ["GH_REPO"]
           token = os.environ["GH_TOKEN"]
-          tag = "coolify-full-snapshot"
+          tag = "coolify-state-v2"
           target_dir = sys.argv[2]
 
           if mode == "download":
@@ -100,7 +101,7 @@ jobs:
                   print(f"No release '{tag}' found yet in {repo} (fresh run).")
                   sys.exit(2)
               rel = json.loads(r.stdout)
-              assets = sorted([a for a in rel.get("assets", []) if a["name"].startswith("coolify-full.tar.zst.")], key=lambda x: x["name"])
+              assets = sorted([a for a in rel.get("assets", []) if a["name"].startswith("coolify-state.tar.zst.")], key=lambda x: x["name"])
               if not assets:
                   print("No snapshot parts found in release (fresh run).")
                   sys.exit(2)
@@ -120,14 +121,14 @@ jobs:
               sys.exit(0)
 
           elif mode == "upload":
-              parts = sorted(glob.glob(os.path.join(target_dir, "coolify-full.tar.zst.*")))
+              parts = sorted(glob.glob(os.path.join(target_dir, "coolify-state.tar.zst.*")))
               if not parts:
                   print("[ERROR] No snapshot parts to upload!")
                   sys.exit(1)
 
               r = api_req("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}", token)
               if r.returncode != 0:
-                  cr = api_req("POST", f"https://api.github.com/repos/{repo}/releases", token, data={"tag_name": tag, "name": "Coolify Full-Engine Snapshot", "body": "Complete /var/lib/docker + /data/coolify + SSH snapshot"})
+                  cr = api_req("POST", f"https://api.github.com/repos/{repo}/releases", token, data={"tag_name": tag, "name": "Coolify Whole-State Snapshot", "body": "Complete /data/coolify + /var/lib/docker/volumes + SSH snapshot"})
                   if cr.returncode != 0:
                       print(f"[ERROR] Failed to create release: {cr.stderr.strip()}")
                       sys.exit(1)
@@ -135,8 +136,7 @@ jobs:
               else:
                   rel = json.loads(r.stdout)
 
-              # Upload new parts with temporary suffix first, then delete old and rename
-              old_assets = [a for a in rel.get("assets", []) if a["name"].startswith("coolify-full.tar.zst.")]
+              old_assets = [a for a in rel.get("assets", []) if a["name"].startswith("coolify-state.tar.zst.")]
               uploaded_ids = []
               total = 0
               for p in parts:
@@ -166,6 +166,8 @@ jobs:
           WAIT_PIDS+=($!)
           (curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb && sudo dpkg -i /tmp/cloudflared.deb >/dev/null 2>&1 && rm -f /tmp/cloudflared.deb) &
           WAIT_PIDS+=($!)
+          (sudo docker pull -q nginx:alpine >/dev/null 2>&1 || true) &
+          WAIT_PIDS+=($!)
 
           if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
             (
@@ -179,7 +181,7 @@ jobs:
           wait "${WAIT_PIDS[@]}"
           echo "Parallel pre-setup completed in $(($(date +%s) - t0))s."
 
-      - name: Restore Full Coolify Engine OR Fresh Install
+      - name: Install Coolify & Restore Whole State (<3m Ready)
         env:
           COOLIFY_VER: ${{ inputs.coolify_version }}
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
@@ -193,7 +195,6 @@ jobs:
             exit 1
           fi
 
-          # Start Nginx Auto-Router & Cloudflare Tunnel immediately
           mkdir -p /tmp/cf_router
           cat << EOF > /tmp/cf_router/nginx.conf
           events { worker_connections 1024; }
@@ -249,25 +250,69 @@ jobs:
           }
           EOF
 
+          sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+          sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+            -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+            nginx:alpine >/dev/null
+          nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+          echo $! > /tmp/cf_router/cloudflared.pid
+
+          echo "Installing Coolify base images (version: $COOLIFY_VER)..."
+          if [ "$COOLIFY_VER" = "latest" ]; then
+            curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash
+          else
+            curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash -s "$COOLIFY_VER"
+          fi
+
           if [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null)" = "0" ]; then
-            echo "=== FULL-ENGINE SNAPSHOT FOUND! Restoring entire /var/lib/docker + /data/coolify + SSH ==="
+            echo "=== WHOLE-STATE SNAPSHOT FOUND! Restoring /data/coolify (with exact .env/APP_KEY) + /var/lib/docker/volumes ==="
+            (cd /data/coolify/source && sudo docker compose -f docker-compose.yml -f docker-compose.prod.yml down) >/dev/null 2>&1 || true
             sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
-            sudo rm -rf /var/lib/docker /data/coolify
-            cat /tmp/restore_parts/coolify-full.tar.zst.* | sudo tar -I "zstd -d" -xpf - -C /
+
+            sudo rm -rf /var/lib/docker/volumes /data/coolify
+            cat /tmp/restore_parts/coolify-state.tar.zst.* | sudo tar -I "zstd -d" -xpf - -C /
             sudo rm -rf /tmp/restore_parts
             sudo chmod 700 /root/.ssh 2>/dev/null || true
             sudo chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
+
             sudo systemctl start containerd docker
 
-            echo "Waiting for restored Coolify containers to boot..."
-            for i in $(seq 1 60); do
-              if curl -fsS -o /dev/null http://127.0.0.1:8000; then
-                break
-              fi
-              sleep 1
-            done
+            # Start Coolify with exact restored .env (APP_KEY + DB_PASSWORD) & exact coolify-db volume!
+            (cd /data/coolify/source && sudo docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d) >/dev/null 2>&1 || true
+            if sudo test -f /data/coolify/proxy/docker-compose.yml; then
+              (cd /data/coolify/proxy && sudo docker compose up -d) >/dev/null 2>&1 || true
+            fi
 
-            # Apply live SQL dumps if snapshot was taken while apps were running
+            # Start all Coolify-managed stacks in parallel
+            sudo docker network create --attachable coolify >/dev/null 2>&1 || true
+            for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
+              sudo test -d "$base_dir" || continue
+              for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+                cdir=$(dirname "$cfile")
+                stack_name=$(basename "$cdir")
+                (
+                  sudo docker network create --attachable "$stack_name" >/dev/null 2>&1 || true
+                  cd "$cdir" && sudo docker compose -p "$stack_name" up -d >/dev/null || echo "[WARN] Failed to start stack '$stack_name'"
+                  sudo docker network connect "$stack_name" coolify-proxy >/dev/null 2>&1 || true
+                  echo "[RESTORE] Stack '$stack_name' started"
+                ) &
+              done
+            done
+            wait
+
+            # Restore any container writable-layer diffs
+            if sudo test -d /data/coolify/_container_diffs; then
+              for dtar in $(sudo find /data/coolify/_container_diffs -maxdepth 1 -name '*.tar' -size +0c 2>/dev/null); do
+                cname=$(basename "$dtar" .tar)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && continue
+                sudo docker cp "$dtar" "${cid}:/tmp/_restore_diff.tar" 2>/dev/null && \
+                sudo docker exec "$cid" sh -c 'tar -xpf /tmp/_restore_diff.tar -C / 2>/dev/null || true; rm -f /tmp/_restore_diff.tar' || true
+              done
+              sudo rm -rf /data/coolify/_container_diffs
+            fi
+
+            # Apply live SQL dumps if snapshot was taken mid-run
             if sudo test -d /data/coolify/_live_dumps && [ -n "$(sudo ls -A /data/coolify/_live_dumps 2>/dev/null)" ]; then
               for dump in $(sudo find /data/coolify/_live_dumps -maxdepth 1 -name '*.sql' -size +0c 2>/dev/null); do
                 cname=$(basename "$dump" .sql)
@@ -280,37 +325,34 @@ jobs:
                   sudo docker exec -e PGPASSWORD="$CDB_PASS" -i coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" < "$dump" >/dev/null 2>&1 || true
                 elif sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
                   root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                  [ -n "$root_pw" ] && sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
+                  if [ -n "$root_pw" ]; then
+                    for _ in $(seq 1 25); do
+                      sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-admin ping -uroot --silent 2>/dev/null || MYSQL_PWD='$root_pw' mysqladmin ping -uroot --silent 2>/dev/null" && break
+                      sleep 0.5
+                    done
+                    sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
+                  fi
                 elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  for _ in $(seq 1 25); do
+                    sudo docker exec "$cid" pg_isready -U "${pg_user:-postgres}" >/dev/null 2>&1 && break
+                    sleep 0.5
+                  done
                   sudo docker exec -i "$cid" psql -U "${pg_user:-postgres}" -d postgres < "$dump" >/dev/null 2>&1 || true
                 fi
               done
               sudo rm -rf /data/coolify/_live_dumps
             fi
-            echo "=== FULL-ENGINE RESTORE COMPLETE in $(($(date +%s) - t0))s! ==="
-          else
-            echo "No full snapshot found — installing fresh Coolify (version: $COOLIFY_VER)..."
-            if [ "$COOLIFY_VER" = "latest" ]; then
-              curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash
-            else
-              curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash -s "$COOLIFY_VER"
-            fi
-            for i in $(seq 1 90); do
-              curl -fsS -o /dev/null http://127.0.0.1:8000 && break
-              sleep 1
-            done
+            echo "=== WHOLE-STATE RESTORE COMPLETE in $(($(date +%s) - t0))s! ==="
           fi
 
-          sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
-          sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
-            -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
-            nginx:alpine >/dev/null
-          nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
-          echo $! > /tmp/cf_router/cloudflared.pid
+          for i in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:8000 && break
+            sleep 1
+          done
           sudo docker ps --format "table {{.Names}}\t{{.Status}}"
 
-      - name: Run Auto-Router, WordPress Patcher & Realtime Full-Engine Sync
+      - name: Run Auto-Router, WordPress Patcher & Realtime Whole-State Sync
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           ROOT_DOMAIN: ${{ inputs.domain }}
@@ -358,9 +400,11 @@ jobs:
             local why="$1"
             local t0
             t0=$(date +%s)
-            echo "[SYNC-BACKUP:${why}] Creating full-engine snapshot (/var/lib/docker + /data/coolify)..."
+            echo "[SYNC-BACKUP:${why}] Snapshotting /data/coolify + /var/lib/docker/volumes..."
 
-            sudo rm -rf /data/coolify/_live_dumps && sudo mkdir -p /data/coolify/_live_dumps
+            sudo rm -rf /data/coolify/_live_dumps /data/coolify/_container_diffs
+            sudo mkdir -p /data/coolify/_live_dumps /data/coolify/_container_diffs
+
             if sudo docker ps -q --filter "name=^/coolify-db$" | grep -q .; then
               CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
               CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
@@ -383,6 +427,12 @@ jobs:
                 elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
                   sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                 fi
+
+                diff_list=$(sudo docker diff "$cid" 2>/dev/null | awk '$1=="A" || $1=="C" {print $2}' | grep -vE '^/(tmp|var/tmp|var/cache|var/log|run|proc|sys|dev)(/|$)' || true)
+                if [ -n "$diff_list" ]; then
+                  echo "$diff_list" | sudo docker exec -i "$cid" sh -c 'tar --no-recursion -cpf - -T - 2>/dev/null || true' 2>/dev/null | sudo tee "/data/coolify/_container_diffs/${cname}.tar" >/dev/null || true
+                  sudo test -s "/data/coolify/_container_diffs/${cname}.tar" || sudo rm -f "/data/coolify/_container_diffs/${cname}.tar"
+                fi
               ) &
             done
             wait
@@ -395,20 +445,19 @@ jobs:
 
             sync
             sudo rm -rf /tmp/bk_parts && mkdir -p /tmp/bk_parts
-            PATHS="/var/lib/docker /data/coolify"
+            PATHS="/var/lib/docker/volumes /data/coolify"
             sudo test -f /root/.ssh/authorized_keys && PATHS="$PATHS /root/.ssh/authorized_keys"
 
             sudo tar -I "zstd -T0 -1" --warning=no-file-changed --ignore-failed-read \
-              --exclude='/var/lib/docker/tmp/*' \
-              --exclude='/var/lib/docker/buildkit/*' \
               --exclude='/data/coolify/backups/*' \
-              -cpf - $PATHS 2>/dev/null | split -b 1800M - /tmp/bk_parts/coolify-full.tar.zst.
+              -cpf - $PATHS 2>/dev/null | split -b 1800M - /tmp/bk_parts/coolify-state.tar.zst.
 
             python3 /tmp/gh_release_sync.py upload /tmp/bk_parts
             rm -rf /tmp/bk_parts
+            date +%s > /tmp/cf_router/last_bk_ts
             local t1
             t1=$(date +%s)
-            echo "[SYNC-BACKUP:${why}] Full-engine snapshot uploaded in $((t1 - t0))s."
+            echo "[SYNC-BACKUP:${why}] Done in $((t1 - t0))s."
           }
 
           do_snapshot "$REASON"
@@ -638,12 +687,13 @@ jobs:
             done
           }
 
+          # Watch app/service/theme/plugin changes (exclude coolify-db/redis heartbeats & _live_dumps)
           get_struct_hash() {
             {
               sudo docker ps -a --format '{{.Names}}:{{.State}}' 2>/dev/null | sort
               sudo docker volume ls -q 2>/dev/null | sort
               sudo find /data/coolify/databases /data/coolify/services /data/coolify/applications -maxdepth 4 -printf '%p:%T@\n' 2>/dev/null | sort
-              sudo sh -c 'stat -c "%n:%Y" /var/lib/docker/volumes/*/_data /var/lib/docker/volumes/*/_data/wp-content/* /var/lib/docker/volumes/*/_data/* 2>/dev/null' | sort
+              sudo sh -c 'stat -c "%n:%Y" /var/lib/docker/volumes/*/_data/wp-content/* /var/lib/docker/volumes/*/_data/wp-content/themes/* /var/lib/docker/volumes/*/_data/wp-content/plugins/* 2>/dev/null' | sort
             } | sha256sum | awk '{print $1}'
           }
 
@@ -669,7 +719,7 @@ jobs:
           TOTAL_SECONDS=$((DURATION * 60))
           ELAPSED=0
 
-          echo "Watchdog active for ${DURATION} minutes (Realtime Full-Engine Sync + 5m Safety Sync)..."
+          echo "Watchdog active for ${DURATION} minutes (Realtime Whole-State Sync + 5m Safety Sync)..."
           while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
             sleep 3
             ELAPSED=$((ELAPSED + 3))
@@ -693,15 +743,16 @@ jobs:
               if [ -f /tmp/cf_router/rt_pending ]; then
                 now_ts=$(date +%s)
                 pend_ts=$(cat /tmp/cf_router/rt_pending 2>/dev/null || echo "$now_ts")
-                if [ $((now_ts - pend_ts)) -ge 10 ]; then
+                last_bk=$(cat /tmp/cf_router/last_bk_ts 2>/dev/null || echo 0)
+                if [ $((now_ts - pend_ts)) -ge 10 ] && [ $((now_ts - last_bk)) -ge 25 ]; then
                   rm -f /tmp/cf_router/rt_pending
-                  echo "[REALTIME-SYNC] Change settled — uploading full-engine snapshot..."
+                  echo "[REALTIME-SYNC] Change settled — uploading whole-state snapshot..."
                   /tmp/run_backup.sh "realtime" &
                 fi
               fi
 
               if [ $((ELAPSED % 300)) -eq 0 ]; then
-                echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing full-engine snapshot to $GH_REPO..."
+                echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing whole-state snapshot to $GH_REPO..."
                 /tmp/run_backup.sh "5m-periodic" &
               fi
             fi
