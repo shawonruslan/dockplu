@@ -89,7 +89,7 @@ jobs:
               return subprocess.run(cmd, capture_output=True, text=True)
 
           def verify_archive(path):
-              if subprocess.run(["tar", "-I", "zstd -d -T0", "-tf", path], capture_output=True).returncode == 0:
+              if subprocess.run(["tar", "-I", "zstd -d", "-tf", path], capture_output=True).returncode == 0:
                   return True
               if subprocess.run(["tar", "-tzf", path], capture_output=True).returncode == 0:
                   return True
@@ -153,13 +153,17 @@ jobs:
               print(f"[SYNC-BACKUP] Verified & uploaded {asset_zst} ({os.path.getsize(local_file)} bytes) to {repo}!")
           PYEOF
 
-          # Run disk cleanup, zstd check, cloudflared download, nginx pull, and backup download ALL in parallel!
+          # Run disk cleanup fully detached (never block boot!), and wait only for fast network pre-fetches
           if [ "$FREE_DISK" = "true" ]; then
-            (sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost && sudo apt-get clean) >/dev/null 2>&1 &
+            nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost && apt-get clean' >/dev/null 2>&1 &
           fi
+          WAIT_PIDS=()
           (command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)) &
+          WAIT_PIDS+=($!)
           (curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb && sudo dpkg -i /tmp/cloudflared.deb >/dev/null 2>&1 && rm -f /tmp/cloudflared.deb) &
+          WAIT_PIDS+=($!)
           (sudo docker pull -q nginx:alpine >/dev/null 2>&1 || true) &
+          WAIT_PIDS+=($!)
 
           if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
             (
@@ -168,10 +172,11 @@ jobs:
               python3 /tmp/gh_release_sync.py download /tmp/restore/coolify-backup.archive
               echo $? > /tmp/restore/dl_rc
             ) &
+            WAIT_PIDS+=($!)
           fi
-          wait
+          wait "${WAIT_PIDS[@]}"
           if [ -f /tmp/restore/coolify-backup.archive ] && [ "$(cat /tmp/restore/dl_rc 2>/dev/null)" = "0" ]; then
-            sudo tar -I "zstd -d -T0" -xpf /tmp/restore/coolify-backup.archive -C /tmp/restore
+            sudo tar -I "zstd -d" -xpf /tmp/restore/coolify-backup.archive -C /tmp/restore
             sudo rm -f /tmp/restore/coolify-backup.archive
             echo "[PRE-FETCH] Backup downloaded & extracted in $(($(date +%s) - t0))s!"
           fi
