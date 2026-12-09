@@ -651,9 +651,9 @@ jobs:
             sync
             sudo rsync -a --numeric-ids --exclude 'source/.env' /data/coolify/ /tmp/backup_stage/data_coolify/ 2>/dev/null || true
 
-            for vdir in /var/lib/docker/volumes/*; do
-              [ -d "$vdir" ] || continue
-              vname=$(basename "$vdir")
+            for vname in $(sudo docker volume ls -q 2>/dev/null); do
+              vdir="/var/lib/docker/volumes/${vname}"
+              sudo test -d "$vdir" || continue
               [[ "$vname" == coolify-db* ]] && continue
               [[ "$vname" == coolify-redis* ]] && continue
               [[ "$vname" == "metadata.db" ]] && continue
@@ -676,7 +676,7 @@ jobs:
               done
             done
 
-            echo "[SYNC-BACKUP:${why}] Staged: apps=${#app_cids[@]}, coolify_db=$(wc -c < /tmp/backup_stage/coolify_db.sql 2>/dev/null || echo 0)B, vols=$(ls -1 /tmp/backup_stage/docker_volumes 2>/dev/null | wc -l), dumps=$(ls -1 /tmp/backup_stage/app_dumps 2>/dev/null | wc -l), anon=$(ls -1 /tmp/backup_stage/anon_volumes 2>/dev/null | wc -l)"
+            echo "[SYNC-BACKUP:${why}] Staged: apps=${#app_cids[@]}, coolify_db=$(wc -c < /tmp/backup_stage/coolify_db.sql 2>/dev/null || echo 0)B, vols=$(sudo ls -1 /tmp/backup_stage/docker_volumes 2>/dev/null | wc -l), dumps=$(sudo ls -1 /tmp/backup_stage/app_dumps 2>/dev/null | wc -l), anon=$(sudo ls -1 /tmp/backup_stage/anon_volumes 2>/dev/null | wc -l)"
             sudo rm -f /tmp/coolify-backup.tar.zst
             sudo tar -I "zstd -T0 -1" -cpf /tmp/coolify-backup.tar.zst -C /tmp/backup_stage . 2>/dev/null
             sudo rm -rf /tmp/backup_stage
@@ -920,7 +920,7 @@ jobs:
               sudo docker ps -a --format '{{.Names}}:{{.State}}' 2>/dev/null | sort
               sudo docker volume ls -q 2>/dev/null | sort
               sudo find /data/coolify/databases /data/coolify/services /data/coolify/applications -maxdepth 4 -printf '%p:%T@\n' 2>/dev/null | sort
-              sudo stat -c '%n:%Y' /var/lib/docker/volumes/*/_data /var/lib/docker/volumes/*/_data/wp-content/* /var/lib/docker/volumes/*/_data/* 2>/dev/null | sort
+              sudo sh -c 'stat -c "%n:%Y" /var/lib/docker/volumes/*/_data /var/lib/docker/volumes/*/_data/wp-content/* /var/lib/docker/volumes/*/_data/* 2>/dev/null' | sort
             } | sha256sum | awk '{print $1}'
           }
 
