@@ -266,7 +266,7 @@ jobs:
 
           if [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null)" = "0" ]; then
             echo "=== WHOLE-STATE SNAPSHOT FOUND! Restoring /data/coolify (with exact .env/APP_KEY) + /var/lib/docker/volumes ==="
-            (cd /data/coolify/source && sudo docker compose -f docker-compose.yml -f docker-compose.prod.yml down) >/dev/null 2>&1 || true
+            sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml down' >/dev/null 2>&1 || true
             sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
 
             sudo rm -rf /var/lib/docker/volumes /data/coolify
@@ -278,9 +278,9 @@ jobs:
             sudo systemctl start containerd docker
 
             # Start Coolify with exact restored .env (APP_KEY + DB_PASSWORD) & exact coolify-db volume!
-            (cd /data/coolify/source && sudo docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d) >/dev/null 2>&1 || true
+            sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d' >/dev/null 2>&1 || true
             if sudo test -f /data/coolify/proxy/docker-compose.yml; then
-              (cd /data/coolify/proxy && sudo docker compose up -d) >/dev/null 2>&1 || true
+              sudo bash -c 'cd /data/coolify/proxy && docker compose up -d' >/dev/null 2>&1 || true
             fi
 
             # Start all Coolify-managed stacks in parallel
@@ -292,9 +292,12 @@ jobs:
                 stack_name=$(basename "$cdir")
                 (
                   sudo docker network create --attachable "$stack_name" >/dev/null 2>&1 || true
-                  cd "$cdir" && sudo docker compose -p "$stack_name" up -d >/dev/null || echo "[WARN] Failed to start stack '$stack_name'"
-                  sudo docker network connect "$stack_name" coolify-proxy >/dev/null 2>&1 || true
-                  echo "[RESTORE] Stack '$stack_name' started"
+                  if sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$stack_name" >/dev/null 2>&1; then
+                    sudo docker network connect "$stack_name" coolify-proxy >/dev/null 2>&1 || true
+                    echo "[RESTORE] Stack '$stack_name' started"
+                  else
+                    echo "[WARN] Failed to start stack '$stack_name'"
+                  fi
                 ) &
               done
             done
