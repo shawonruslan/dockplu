@@ -165,7 +165,7 @@ jobs:
           PYEOF
 
           if [ "$FREE_DISK" = "true" ]; then
-            nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost && apt-get clean' >/dev/null 2>&1 &
+            nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules /usr/share/swift && apt-get clean' >/dev/null 2>&1 &
           fi
           WAIT_PIDS=()
           (command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)) &
@@ -362,7 +362,9 @@ jobs:
 
             sync
             sudo rm -rf /tmp/bk_parts && mkdir -p /tmp/bk_parts
-            sudo tar -I "zstd -T0 -1" --warning=no-file-changed --ignore-failed-read \
+            sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+              --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
+              --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
               -cpf - /var/lib/docker/volumes /etc/dokploy 2>/dev/null | split -b 1800M - /tmp/bk_parts/dokploy-full.tar.zst.
 
             python3 /tmp/gh_release_sync.py upload /tmp/bk_parts
