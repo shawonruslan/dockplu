@@ -250,23 +250,8 @@ jobs:
           }
           EOF
 
-          sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
-          sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
-            -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
-            nginx:alpine >/dev/null
-          nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
-          echo $! > /tmp/cf_router/cloudflared.pid
-
-          echo "Installing Coolify base images (version: $COOLIFY_VER)..."
-          if [ "$COOLIFY_VER" = "latest" ]; then
-            curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash
-          else
-            curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash -s "$COOLIFY_VER"
-          fi
-
           if [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null)" = "0" ]; then
-            echo "=== WHOLE-STATE SNAPSHOT FOUND! Restoring /data/coolify (with exact .env/APP_KEY) + /var/lib/docker/volumes ==="
-            sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml down' >/dev/null 2>&1 || true
+            echo "=== WHOLE-STATE SNAPSHOT FOUND! Fast-Restoring /data/coolify + /var/lib/docker/volumes ==="
             sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
 
             sudo rm -rf /var/lib/docker/volumes /data/coolify
@@ -274,17 +259,61 @@ jobs:
             sudo rm -rf /tmp/restore_parts
             sudo chmod 700 /root/.ssh 2>/dev/null || true
             sudo chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
+            sudo systemctl enable --now ssh >/dev/null 2>&1 || true
 
             sudo systemctl start containerd docker
 
-            # Start Coolify with exact restored .env (APP_KEY + DB_PASSWORD) & exact coolify-db volume!
-            sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d' >/dev/null 2>&1 || true
+            sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+            sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+              -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+              nginx:alpine >/dev/null &
+
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+
+            sudo docker network create --attachable coolify >/dev/null 2>&1 || true
+
+            # Pull Coolify, proxy & all app stack images in parallel (skips slow install.sh!)
+            PULL_PIDS=()
+            (sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env pull -q' >/dev/null 2>&1 || true) &
+            PULL_PIDS+=($!)
             if sudo test -f /data/coolify/proxy/docker-compose.yml; then
-              sudo bash -c 'cd /data/coolify/proxy && docker compose up -d' >/dev/null 2>&1 || true
+              (sudo bash -c 'cd /data/coolify/proxy && docker compose pull -q' >/dev/null 2>&1 || true) &
+              PULL_PIDS+=($!)
+            fi
+            for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
+              sudo test -d "$base_dir" || continue
+              for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+                cdir=$(dirname "$cfile")
+                (sudo bash -c 'cd "$1" && docker compose pull -q' _ "$cdir" >/dev/null 2>&1 || true) &
+                PULL_PIDS+=($!)
+              done
+            done
+            wait "${PULL_PIDS[@]}"
+
+            # If coolify-db live dump exists, boot coolify-db alone first to avoid psql DROP TABLE lock with coolify app
+            if sudo test -s /data/coolify/_live_dumps/coolify-db.sql; then
+              echo "[RESTORE] Importing coolify-db dump before starting Coolify..."
+              sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d postgres' >/dev/null 2>&1 || true
+              CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
+              CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              for _ in $(seq 1 20); do
+                sudo docker exec coolify-db pg_isready -U "${CDB_USER:-coolify}" >/dev/null 2>&1 && break
+                sleep 0.5
+              done
+              timeout 30 sudo docker exec -e PGPASSWORD="$CDB_PASS" -e PGOPTIONS="-c lock_timeout=5000" -i coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" < /data/coolify/_live_dumps/coolify-db.sql >/dev/null 2>&1 || true
+              sudo rm -f /data/coolify/_live_dumps/coolify-db.sql
             fi
 
-            # Start all Coolify-managed stacks in parallel
-            sudo docker network create --attachable coolify >/dev/null 2>&1 || true
+            # Start Coolify, proxy & all stacks in parallel
+            START_PIDS=()
+            (sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d' >/dev/null 2>&1 || true) &
+            START_PIDS+=($!)
+            if sudo test -f /data/coolify/proxy/docker-compose.yml; then
+              (sudo bash -c 'cd /data/coolify/proxy && docker compose up -d' >/dev/null 2>&1 || true) &
+              START_PIDS+=($!)
+            fi
             for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
               sudo test -d "$base_dir" || continue
               for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
@@ -299,58 +328,70 @@ jobs:
                     echo "[WARN] Failed to start stack '$stack_name'"
                   fi
                 ) &
+                START_PIDS+=($!)
               done
             done
-            wait
+            wait "${START_PIDS[@]}"
 
             # Restore any container writable-layer diffs
             if sudo test -d /data/coolify/_container_diffs; then
+              echo "[RESTORE] Applying container diffs..."
               for dtar in $(sudo find /data/coolify/_container_diffs -maxdepth 1 -name '*.tar' -size +0c 2>/dev/null); do
                 cname=$(basename "$dtar" .tar)
                 cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
                 [ -z "$cid" ] && continue
-                sudo docker cp "$dtar" "${cid}:/tmp/_restore_diff.tar" 2>/dev/null && \
-                sudo docker exec "$cid" sh -c 'tar -xpf /tmp/_restore_diff.tar -C / 2>/dev/null || true; rm -f /tmp/_restore_diff.tar' || true
+                timeout 20 sudo docker cp "$dtar" "${cid}:/tmp/_restore_diff.tar" 2>/dev/null && \
+                timeout 20 sudo docker exec "$cid" sh -c 'tar -xpf /tmp/_restore_diff.tar -C / 2>/dev/null || true; rm -f /tmp/_restore_diff.tar' || true
               done
               sudo rm -rf /data/coolify/_container_diffs
             fi
 
-            # Apply live SQL dumps if snapshot was taken mid-run
+            # Apply remaining app live SQL dumps (with strict timeouts to prevent locks)
             if sudo test -d /data/coolify/_live_dumps && [ -n "$(sudo ls -A /data/coolify/_live_dumps 2>/dev/null)" ]; then
+              echo "[RESTORE] Importing app DB live dumps..."
               for dump in $(sudo find /data/coolify/_live_dumps -maxdepth 1 -name '*.sql' -size +0c 2>/dev/null); do
                 cname=$(basename "$dump" .sql)
                 cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
                 [ -z "$cid" ] && continue
-                if [ "$cname" = "coolify-db" ]; then
-                  CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
-                  CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
-                  CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
-                  sudo docker exec -e PGPASSWORD="$CDB_PASS" -i coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" < "$dump" >/dev/null 2>&1 || true
-                elif sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
+                if sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
                   root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
                   if [ -n "$root_pw" ]; then
-                    for _ in $(seq 1 25); do
-                      sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-admin ping -uroot --silent 2>/dev/null || MYSQL_PWD='$root_pw' mysqladmin ping -uroot --silent 2>/dev/null" && break
+                    for _ in $(seq 1 20); do
+                      timeout 5 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-admin ping -uroot --silent 2>/dev/null || MYSQL_PWD='$root_pw' mysqladmin ping -uroot --silent 2>/dev/null" && break
                       sleep 0.5
                     done
-                    sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
+                    timeout 30 sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
                   fi
                 elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                  for _ in $(seq 1 25); do
-                    sudo docker exec "$cid" pg_isready -U "${pg_user:-postgres}" >/dev/null 2>&1 && break
+                  for _ in $(seq 1 20); do
+                    timeout 5 sudo docker exec "$cid" pg_isready -U "${pg_user:-postgres}" >/dev/null 2>&1 && break
                     sleep 0.5
                   done
-                  sudo docker exec -i "$cid" psql -U "${pg_user:-postgres}" -d postgres < "$dump" >/dev/null 2>&1 || true
+                  timeout 30 sudo docker exec -e PGOPTIONS="-c lock_timeout=5000" -i "$cid" psql -U "${pg_user:-postgres}" -d postgres < "$dump" >/dev/null 2>&1 || true
                 fi
               done
               sudo rm -rf /data/coolify/_live_dumps
             fi
             echo "=== WHOLE-STATE RESTORE COMPLETE in $(($(date +%s) - t0))s! ==="
+          else
+            echo "No snapshot found — installing fresh Coolify (version: $COOLIFY_VER)..."
+            sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+            sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+              -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+              nginx:alpine >/dev/null
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+            if [ "$COOLIFY_VER" = "latest" ]; then
+              curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash
+            else
+              curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash -s "$COOLIFY_VER"
+            fi
           fi
 
-          for i in $(seq 1 60); do
-            curl -fsS -o /dev/null http://127.0.0.1:8000 && break
+          echo "[WAIT] Checking Coolify panel on port 8000..."
+          for i in $(seq 1 30); do
+            curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:8000 && break
             sleep 1
           done
           sudo docker ps --format "table {{.Names}}\t{{.Status}}"
