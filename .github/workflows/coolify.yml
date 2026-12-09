@@ -275,7 +275,7 @@ jobs:
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
         run: |
-          if [ ! -d /tmp/restore/data_coolify ] && [ ! -s /tmp/restore/coolify_db.sql ]; then
+          if ! sudo test -d /tmp/restore/data_coolify && ! sudo test -s /tmp/restore/coolify_db.sql; then
             echo "No previous backup found in $GH_REPO (fresh run). Waiting for Coolify UI..."
             for i in $(seq 1 60); do
               curl -fsS -o /dev/null http://127.0.0.1:8000 && break
@@ -291,7 +291,7 @@ jobs:
           sudo docker stop coolify coolify-redis coolify-realtime >/dev/null 2>&1 || true
 
           # 2. Restore APP_KEY safely via Python while keeping new runner's DB_PASSWORD
-          if [ -s /tmp/restore/coolify_app_key.txt ] && [ -f /data/coolify/source/.env ]; then
+          if sudo test -s /tmp/restore/coolify_app_key.txt && sudo test -f /data/coolify/source/.env; then
             sudo python3 - /data/coolify/source/.env /tmp/restore/coolify_app_key.txt << 'PYEOF'
           import sys
           env_path, key_path = sys.argv[1], sys.argv[2]
@@ -315,23 +315,23 @@ jobs:
           fi
 
           # 3. Mirror /data/coolify, SSH keys, and host binds
-          if [ -d /tmp/restore/data_coolify ]; then
+          if sudo test -d /tmp/restore/data_coolify; then
             sudo rsync -a --delete --numeric-ids --exclude 'source/.env' /tmp/restore/data_coolify/ /data/coolify/
             echo "[RESTORE] /data/coolify mirrored"
           fi
-          if [ -f /tmp/restore/root_authorized_keys ]; then
+          if sudo test -f /tmp/restore/root_authorized_keys; then
             sudo mkdir -p /root/.ssh && sudo chmod 700 /root/.ssh
             sudo cp /tmp/restore/root_authorized_keys /root/.ssh/authorized_keys
             sudo chmod 600 /root/.ssh/authorized_keys
           fi
-          if [ -d /tmp/restore/host_binds/root ]; then
+          if sudo test -d /tmp/restore/host_binds/root; then
             sudo rsync -a --numeric-ids /tmp/restore/host_binds/root/ /
           fi
 
           # 4. Pre-pull all app compose images IN PARALLEL with volume + DB restore!
           sudo docker network create --attachable coolify >/dev/null 2>&1 || true
           for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
-            [ -d "$base_dir" ] || continue
+            sudo test -d "$base_dir" || continue
             for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
               cdir=$(dirname "$cfile")
               stack_name=$(basename "$cdir")
@@ -341,7 +341,7 @@ jobs:
 
           # 5. Restore Coolify DB in parallel with 8-worker Docker volume restore
           (
-            if [ -s /tmp/restore/coolify_db.sql ]; then
+            if sudo test -s /tmp/restore/coolify_db.sql; then
               CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
               CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
               CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
@@ -373,15 +373,15 @@ jobs:
           export -f restore_one_volume
 
           vol_count=0
-          if [ -d /tmp/restore/docker_volumes ]; then
-            vol_count=$(find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d ! -name 'coolify-db*' ! -name 'coolify-redis*' | wc -l)
-            find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d | xargs -r -P 8 -I {} bash -c 'restore_one_volume "{}"'
+          if sudo test -d /tmp/restore/docker_volumes; then
+            vol_count=$(sudo find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d ! -name 'coolify-db*' ! -name 'coolify-redis*' | wc -l)
+            sudo find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d | xargs -r -P 8 -I {} bash -c 'restore_one_volume "{}"'
           fi
           wait
 
           # 6. Recreate Coolify control plane (so restored APP_KEY is loaded) + proxy in parallel
           (
-            if [ -f /data/coolify/source/docker-compose.yml ]; then
+            if sudo test -f /data/coolify/source/docker-compose.yml; then
               (cd /data/coolify/source && sudo docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d --force-recreate coolify coolify-redis) >/dev/null 2>&1 || \
               sudo docker start coolify-redis coolify coolify-realtime >/dev/null 2>&1 || true
             else
@@ -389,14 +389,14 @@ jobs:
             fi
           ) &
           (
-            if [ -f /data/coolify/proxy/docker-compose.yml ]; then
+            if sudo test -f /data/coolify/proxy/docker-compose.yml; then
               (cd /data/coolify/proxy && sudo docker compose up -d) >/dev/null 2>&1 || true
             fi
           ) &
 
           # 7. Start all Coolify-managed compose stacks in parallel (images already pulled!)
           for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
-            [ -d "$base_dir" ] || continue
+            sudo test -d "$base_dir" || continue
             for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
               cdir=$(dirname "$cfile")
               stack_name=$(basename "$cdir")
@@ -412,9 +412,8 @@ jobs:
 
           # 8. Restore anonymous volumes (stop briefly to avoid entrypoint race) + container diffs in parallel
           anon_count=0
-          if [ -d /tmp/restore/anon_volumes ]; then
-            for cdir in /tmp/restore/anon_volumes/*; do
-              [ -d "$cdir" ] || continue
+          if sudo test -d /tmp/restore/anon_volumes; then
+            for cdir in $(sudo find /tmp/restore/anon_volumes -mindepth 1 -maxdepth 1 -type d 2>/dev/null); do
               cname=$(basename "$cdir")
               (
                 cid=""
@@ -439,13 +438,12 @@ jobs:
               ) &
             done
             wait
-            anon_count=$(find /tmp/restore/anon_volumes -mindepth 2 -maxdepth 2 -type d | wc -l)
+            anon_count=$(sudo find /tmp/restore/anon_volumes -mindepth 2 -maxdepth 2 -type d | wc -l)
           fi
 
           diff_count=0
-          if [ -d /tmp/restore/container_diffs ]; then
-            for dtar in /tmp/restore/container_diffs/*.tar; do
-              [ -s "$dtar" ] || continue
+          if sudo test -d /tmp/restore/container_diffs; then
+            for dtar in $(sudo find /tmp/restore/container_diffs -maxdepth 1 -name '*.tar' -size +0c 2>/dev/null); do
               diff_count=$((diff_count + 1))
               (
                 cname=$(basename "$dtar" .tar)
@@ -461,9 +459,8 @@ jobs:
 
           # 9. Smart DB readiness polling + parallel SQL/MongoDB dump restore
           dump_count=0
-          if [ -d /tmp/restore/app_dumps ] && [ "$(ls -A /tmp/restore/app_dumps 2>/dev/null)" ]; then
-            for dump in /tmp/restore/app_dumps/*.sql; do
-              [ -s "$dump" ] || continue
+          if sudo test -d /tmp/restore/app_dumps && [ -n "$(sudo ls -A /tmp/restore/app_dumps 2>/dev/null)" ]; then
+            for dump in $(sudo find /tmp/restore/app_dumps -maxdepth 1 -name '*.sql' -size +0c 2>/dev/null); do
               dump_count=$((dump_count + 1))
               (
                 cname=$(basename "$dump" .sql)
@@ -491,8 +488,7 @@ jobs:
                 fi
               ) &
             done
-            for mdump in /tmp/restore/app_dumps/*.mongo.archive; do
-              [ -s "$mdump" ] || continue
+            for mdump in $(sudo find /tmp/restore/app_dumps -maxdepth 1 -name '*.mongo.archive' -size +0c 2>/dev/null); do
               dump_count=$((dump_count + 1))
               (
                 cname=$(basename "$mdump" .mongo.archive)
@@ -512,7 +508,7 @@ jobs:
 
           # 10. Parallel restart of Coolify app/service stacks
           for base_dir in /data/coolify/services /data/coolify/applications; do
-            [ -d "$base_dir" ] || continue
+            sudo test -d "$base_dir" || continue
             for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
               cdir=$(dirname "$cfile")
               stack_name=$(basename "$cdir")
@@ -586,10 +582,10 @@ jobs:
               sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_dump -U "$CDB_USER" -d "$CDB_NAME" --clean --if-exists --no-owner --no-acl > /tmp/backup_stage/coolify_db.sql || echo "[WARN] coolify-db pg_dump failed"
             fi
 
-            if [ -f /data/coolify/source/.env ]; then
-              sudo grep '^APP_KEY=' /data/coolify/source/.env | head -n1 | cut -d= -f2- > /tmp/backup_stage/coolify_app_key.txt 2>/dev/null || true
+            if sudo test -f /data/coolify/source/.env; then
+              sudo grep '^APP_KEY=' /data/coolify/source/.env | head -n1 | cut -d= -f2- | sudo tee /tmp/backup_stage/coolify_app_key.txt >/dev/null || true
             fi
-            if [ -f /root/.ssh/authorized_keys ]; then
+            if sudo test -f /root/.ssh/authorized_keys; then
               sudo cp /root/.ssh/authorized_keys /tmp/backup_stage/root_authorized_keys 2>/dev/null || true
             fi
 
@@ -638,7 +634,7 @@ jobs:
 
             if [ "$why" = "shutdown" ]; then
               for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
-                [ -d "$base_dir" ] || continue
+                sudo test -d "$base_dir" || continue
                 for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
                   cdir=$(dirname "$cfile")
                   stack_name=$(basename "$cdir")
