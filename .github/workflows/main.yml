@@ -1,4 +1,4 @@
-name: Self-Hosted Dokploy (Cloudflare Auto-Router + Enterprise Universal Sync)
+name: Self-Hosted Dokploy (Cloudflare Auto-Router + Realtime Enterprise Sync)
 
 on:
   workflow_dispatch:
@@ -29,27 +29,29 @@ on:
         default: 'dokploy'
         type: string
       enable_backup_sync:
-        description: 'Auto-restore & sync all apps, DBs, volumes, binds & diffs every 5m'
+        description: 'Auto-restore, realtime add/delete sync & 5m content backup'
         required: true
         default: true
         type: boolean
 
 jobs:
   dokploy:
-    name: Run Dokploy + Cloudflare + Enterprise Sync
+    name: Run Dokploy + Cloudflare + Realtime Sync
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
-      - name: Free Runner Disk Space
-        if: ${{ inputs.free_disk_space }}
+      - name: Free Runner Disk Space & Ensure Fast Tools (zstd)
         run: |
-          echo "Disk usage before cleanup:"
-          df -h /
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost || true
-          sudo apt-get clean
-          echo "Disk usage after cleanup:"
-          df -h /
+          if [ "${{ inputs.free_disk_space }}" = "true" ]; then
+            echo "Disk usage before cleanup:"
+            df -h /
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost || true
+            sudo apt-get clean
+            echo "Disk usage after cleanup:"
+            df -h /
+          fi
+          command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)
 
       - name: Prepare Network & Verify Ports
         run: |
@@ -84,20 +86,20 @@ jobs:
       - name: Wait for Dokploy Web Interface
         run: |
           echo "Waiting for Dokploy on http://127.0.0.1:3000 ..."
-          for i in $(seq 1 60); do
+          for i in $(seq 1 120); do
             if curl -fsS -o /dev/null http://127.0.0.1:3000; then
               echo "Dokploy is up and responding on port 3000!"
               sudo docker service ls
               exit 0
             fi
-            sleep 3
+            sleep 1
           done
-          echo "Dokploy failed to respond on port 3000 within 180 seconds."
+          echo "Dokploy failed to respond on port 3000 within 120 seconds."
           sudo docker service ls || true
           sudo docker ps -a || true
           exit 1
 
-      - name: Install GitHub Release Backup Helper (with Rolling Prev Fallback)
+      - name: Install GitHub Release Backup Helper (Zstd + Rolling Prev Fallback)
         if: ${{ inputs.enable_backup_sync }}
         run: |
           cat << 'PYEOF' > /tmp/gh_release_sync.py
@@ -120,22 +122,31 @@ jobs:
                       opts.extend(["--resolve", f"{h}:443:{ip}"])
               return opts
 
-          def api_req(method, url, token, data=None, file_path=None, accept="application/vnd.github+json"):
+          def api_req(method, url, token, data=None, file_path=None, accept="application/vnd.github+json", content_type="application/zstd"):
               cmd = ["curl", "-fsSL", "-X", method, "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
               cmd.extend(curl_opts())
               if data is not None:
                   cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(data)])
               if file_path is not None:
-                  cmd.extend(["-H", "Content-Type: application/gzip", "--data-binary", f"@{file_path}"])
+                  cmd.extend(["-H", f"Content-Type: {content_type}", "--data-binary", f"@{file_path}"])
               cmd.append(url)
               return subprocess.run(cmd, capture_output=True, text=True)
+
+          def verify_archive(path):
+              if subprocess.run(["tar", "-I", "zstd -d -T0", "-tf", path], capture_output=True).returncode == 0:
+                  return True
+              if subprocess.run(["tar", "-tzf", path], capture_output=True).returncode == 0:
+                  return True
+              return False
 
           mode = sys.argv[1]
           repo = os.environ["GH_REPO"]
           token = os.environ["GH_TOKEN"]
           tag = "dokploy-backup"
-          asset_name = "dokploy-backup.tar.gz"
-          prev_name = "dokploy-backup-prev.tar.gz"
+          asset_zst = "dokploy-backup.tar.zst"
+          prev_zst = "dokploy-backup-prev.tar.zst"
+          asset_gz = "dokploy-backup.tar.gz"
+          prev_gz = "dokploy-backup-prev.tar.gz"
           local_file = sys.argv[2]
 
           if mode == "download":
@@ -144,7 +155,7 @@ jobs:
                   print(f"No release '{tag}' found yet in {repo}.")
                   sys.exit(2)
               rel = json.loads(r.stdout)
-              for candidate in (asset_name, prev_name):
+              for candidate in (asset_zst, prev_zst, asset_gz, prev_gz):
                   asset = next((a for a in rel.get("assets", []) if a["name"] == candidate), None)
                   if not asset:
                       continue
@@ -152,14 +163,14 @@ jobs:
                   cmd.extend(curl_opts())
                   cmd.append(asset["url"])
                   dl = subprocess.run(cmd, capture_output=True, text=True)
-                  if dl.returncode == 0 and subprocess.run(["tar", "-tzf", local_file], capture_output=True).returncode == 0:
+                  if dl.returncode == 0 and verify_archive(local_file):
                       print(f"Downloaded & verified {candidate} ({os.path.getsize(local_file)} bytes)")
                       sys.exit(0)
                   print(f"[WARN] {candidate} failed integrity check, trying fallback...")
               sys.exit(2)
 
           elif mode == "upload":
-              if subprocess.run(["tar", "-tzf", local_file], capture_output=True).returncode != 0:
+              if not verify_archive(local_file):
                   print("[ERROR] Archive integrity check failed; aborting upload to protect existing backup!")
                   sys.exit(1)
 
@@ -173,23 +184,22 @@ jobs:
               else:
                   rel = json.loads(r.stdout)
 
-              # Rotate current -> prev before replacing
-              cur_asset = next((a for a in rel.get("assets", []) if a["name"] == asset_name), None)
-              prev_asset = next((a for a in rel.get("assets", []) if a["name"] == prev_name), None)
+              cur_asset = next((a for a in rel.get("assets", []) if a["name"] == asset_zst), None)
+              prev_asset = next((a for a in rel.get("assets", []) if a["name"] == prev_zst), None)
               if cur_asset:
                   if prev_asset:
                       api_req("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{prev_asset['id']}", token)
-                  api_req("PATCH", f"https://api.github.com/repos/{repo}/releases/assets/{cur_asset['id']}", token, data={"name": prev_name, "label": prev_name})
+                  api_req("PATCH", f"https://api.github.com/repos/{repo}/releases/assets/{cur_asset['id']}", token, data={"name": prev_zst, "label": prev_zst})
 
-              up_url = f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets?name={asset_name}"
-              up = api_req("POST", up_url, token, file_path=local_file)
+              up_url = f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets?name={asset_zst}"
+              up = api_req("POST", up_url, token, file_path=local_file, content_type="application/zstd")
               if up.returncode != 0:
                   print(f"[ERROR] Backup upload failed: {up.stderr.strip()}")
                   sys.exit(1)
-              print(f"[SYNC-BACKUP] Verified & uploaded {asset_name} ({os.path.getsize(local_file)} bytes) to {repo}!")
+              print(f"[SYNC-BACKUP] Verified & uploaded {asset_zst} ({os.path.getsize(local_file)} bytes) to {repo}!")
           PYEOF
 
-      - name: Restore Previous Dokploy & All Apps (from Private Repo)
+      - name: Fast Parallel Restore (Dokploy & All Apps)
         if: ${{ inputs.enable_backup_sync }}
         env:
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
@@ -200,9 +210,10 @@ jobs:
             exit 0
           fi
 
+          t_start=$(date +%s)
           sudo rm -rf /tmp/restore && mkdir -p /tmp/restore
           set +e
-          python3 /tmp/gh_release_sync.py download /tmp/restore/dokploy-backup.tar.gz
+          python3 /tmp/gh_release_sync.py download /tmp/restore/dokploy-backup.archive
           dl_rc=$?
           set -e
           if [ "$dl_rc" -eq 2 ]; then
@@ -213,15 +224,22 @@ jobs:
             exit 1
           fi
 
-          echo "Backup found in $GH_REPO! Restoring Dokploy, all app volumes, bind mounts, diffs, and databases..."
-          sudo tar -xzpf /tmp/restore/dokploy-backup.tar.gz -C /tmp/restore
+          echo "Backup found in $GH_REPO! Running fast parallel restore..."
+          if sudo zstd -t /tmp/restore/dokploy-backup.archive >/dev/null 2>&1; then
+            sudo tar -I "zstd -d -T0" -xpf /tmp/restore/dokploy-backup.archive -C /tmp/restore
+          else
+            sudo tar -xzpf /tmp/restore/dokploy-backup.archive -C /tmp/restore
+          fi
 
           sudo docker service scale dokploy=0 >/dev/null 2>&1 || true
-          sleep 4
+          for _ in $(seq 1 12); do
+            [ "$(sudo docker ps -q --filter 'name=^/dokploy\.' | wc -l)" -eq 0 ] && break
+            sleep 0.5
+          done
 
           if [ -d /tmp/restore/etc_dokploy ]; then
-            sudo rsync -a --numeric-ids /tmp/restore/etc_dokploy/ /etc/dokploy/
-            echo "[RESTORE] /etc/dokploy restored"
+            sudo rsync -a --delete --numeric-ids /tmp/restore/etc_dokploy/ /etc/dokploy/
+            echo "[RESTORE] /etc/dokploy mirrored"
           fi
 
           if [ -d /tmp/restore/host_binds/root ]; then
@@ -229,133 +247,173 @@ jobs:
             echo "[RESTORE] Custom host bind mounts restored"
           fi
 
+          restore_one_volume() {
+            local vdir="$1"
+            local vname
+            vname=$(basename "$vdir")
+            [[ "$vname" == dokploy-postgres* ]] && return 0
+
+            local label_args=()
+            if [ -f "/tmp/restore/vol_labels/${vname}.txt" ]; then
+              while IFS= read -r lbl; do
+                lbl=$(echo "$lbl" | xargs)
+                [ -n "$lbl" ] && [[ "$lbl" == *=* ]] && label_args+=(--label "$lbl")
+              done < "/tmp/restore/vol_labels/${vname}.txt"
+            fi
+            sudo docker volume rm -f "$vname" >/dev/null 2>&1 || true
+            sudo docker volume create "${label_args[@]}" "$vname" >/dev/null
+            sudo rsync -a --numeric-ids "${vdir}/" "/var/lib/docker/volumes/${vname}/"
+            echo "[RESTORE] Volume $vname ($(sudo du -sh "/var/lib/docker/volumes/${vname}/_data" 2>/dev/null | awk '{print $1}'))"
+          }
+          export -f restore_one_volume
+
           vol_count=0
           if [ -d /tmp/restore/docker_volumes ]; then
-            for vdir in /tmp/restore/docker_volumes/*; do
-              [ -d "$vdir" ] || continue
-              vname=$(basename "$vdir")
-              [[ "$vname" == dokploy-postgres* ]] && continue
-
-              label_args=()
-              if [ -f "/tmp/restore/vol_labels/${vname}.txt" ]; then
-                while IFS= read -r lbl; do
-                  lbl=$(echo "$lbl" | xargs)
-                  [ -n "$lbl" ] && [[ "$lbl" == *=* ]] && label_args+=(--label "$lbl")
-                done < "/tmp/restore/vol_labels/${vname}.txt"
-              fi
-              sudo docker volume rm -f "$vname" >/dev/null 2>&1 || true
-              sudo docker volume create "${label_args[@]}" "$vname" >/dev/null
-              sudo rsync -a --numeric-ids "${vdir}/" "/var/lib/docker/volumes/${vname}/"
-              vol_count=$((vol_count + 1))
-              echo "[RESTORE] Volume $vname ($(sudo du -sh "/var/lib/docker/volumes/${vname}/_data" 2>/dev/null | awk '{print $1}'))"
-            done
+            vol_count=$(find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d ! -name 'dokploy-postgres*' | wc -l)
+            find /tmp/restore/docker_volumes -mindepth 1 -maxdepth 1 -type d | xargs -r -P 4 -I {} bash -c 'restore_one_volume "{}"'
           fi
 
           if [ -s /tmp/restore/dokploy_db.sql ]; then
             PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
             if [ -n "$PG_CID" ]; then
-              sudo docker exec -i "$PG_CID" psql -U dokploy -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'dokploy' AND pid <> pg_backend_pid();" || true
-              sudo docker exec -i "$PG_CID" psql -U dokploy -d dokploy < /tmp/restore/dokploy_db.sql || true
+              sudo docker exec -i "$PG_CID" psql -U dokploy -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'dokploy' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
+              sudo docker exec -i "$PG_CID" psql -U dokploy -d dokploy < /tmp/restore/dokploy_db.sql >/dev/null 2>&1 || true
               echo "[RESTORE] Dokploy database restored"
             fi
           fi
 
           sudo docker service scale dokploy=1 >/dev/null 2>&1 || true
-          sleep 5
 
+          # Start all compose apps in parallel
           if [ -d /etc/dokploy/compose ]; then
             for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
               cdir=$(dirname "$cfile")
               proj_name=$(basename "$(dirname "$cdir")")
-              echo "[RESTORE] Starting compose app '$proj_name'..."
-              (cd "$cdir" && sudo docker compose -p "$proj_name" up -d) || true
+              (
+                echo "[RESTORE] Starting compose app '$proj_name'..."
+                cd "$cdir" && sudo docker compose -p "$proj_name" up -d
+              ) &
             done
+            wait
           fi
 
+          # Restore anonymous volumes in parallel as soon as containers exist
           anon_count=0
           if [ -d /tmp/restore/anon_volumes ]; then
-            sleep 5
             for cdir in /tmp/restore/anon_volumes/*; do
               [ -d "$cdir" ] || continue
               cname=$(basename "$cdir")
-              cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
-              [ -z "$cid" ] && continue
-              for mdir in "$cdir"/*; do
-                [ -d "$mdir" ] || continue
-                [ -f "$mdir/dest.txt" ] || continue
-                dest=$(cat "$mdir/dest.txt")
-                target_src=$(sudo docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$dest\"}}{{.Source}}{{end}}{{end}}" "$cid" 2>/dev/null || true)
-                if [ -n "$target_src" ] && [ -d "$mdir/data" ]; then
-                  sudo rsync -a --numeric-ids "$mdir/data/" "$target_src/"
-                  anon_count=$((anon_count + 1))
-                  echo "[RESTORE] Anonymous volume for $cname:$dest"
-                fi
-              done
+              (
+                cid=""
+                for _ in $(seq 1 10); do
+                  cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                  [ -n "$cid" ] && break
+                  sleep 0.5
+                done
+                [ -z "$cid" ] && exit 0
+                for mdir in "$cdir"/*; do
+                  [ -d "$mdir" ] || continue
+                  [ -f "$mdir/dest.txt" ] || continue
+                  dest=$(cat "$mdir/dest.txt")
+                  target_src=$(sudo docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$dest\"}}{{.Source}}{{end}}{{end}}" "$cid" 2>/dev/null || true)
+                  if [ -n "$target_src" ] && [ -d "$mdir/data" ]; then
+                    sudo rsync -a --numeric-ids "$mdir/data/" "$target_src/"
+                    echo "[RESTORE] Anonymous volume for $cname:$dest"
+                  fi
+                done
+              ) &
             done
+            wait
+            anon_count=$(find /tmp/restore/anon_volumes -mindepth 2 -maxdepth 2 -type d | wc -l)
           fi
 
-          # Restore container writable-layer diffs (files modified inside containers outside volumes)
+          # Restore container writable-layer diffs in parallel
           diff_count=0
           if [ -d /tmp/restore/container_diffs ]; then
             for dtar in /tmp/restore/container_diffs/*.tar; do
               [ -s "$dtar" ] || continue
-              cname=$(basename "$dtar" .tar)
-              cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
-              [ -z "$cid" ] && continue
-              sudo docker cp "$dtar" "${cid}:/tmp/_restore_diff.tar" 2>/dev/null && \
-              sudo docker exec "$cid" sh -c 'tar -xpf /tmp/_restore_diff.tar -C / 2>/dev/null || true; rm -f /tmp/_restore_diff.tar' && \
-              diff_count=$((diff_count + 1)) && \
-              echo "[RESTORE] Container writable-layer diff for $cname" || true
+              diff_count=$((diff_count + 1))
+              (
+                cname=$(basename "$dtar" .tar)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && exit 0
+                sudo docker cp "$dtar" "${cid}:/tmp/_restore_diff.tar" 2>/dev/null && \
+                sudo docker exec "$cid" sh -c 'tar -xpf /tmp/_restore_diff.tar -C / 2>/dev/null || true; rm -f /tmp/_restore_diff.tar' && \
+                echo "[RESTORE] Container writable-layer diff for $cname" || true
+              ) &
             done
+            wait
           fi
 
-          # Restore SQL & MongoDB dumps
+          # Smart DB readiness polling + parallel SQL/MongoDB dump restore
           dump_count=0
           if [ -d /tmp/restore/app_dumps ] && [ "$(ls -A /tmp/restore/app_dumps 2>/dev/null)" ]; then
-            echo "Waiting 20s for app databases before applying SQL/Mongo dumps..."
-            sleep 20
             for dump in /tmp/restore/app_dumps/*.sql; do
               [ -s "$dump" ] || continue
-              cname=$(basename "$dump" .sql)
-              cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
-              [ -z "$cid" ] && continue
-              if sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
-                root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                if [ -n "$root_pw" ]; then
-                  sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" && dump_count=$((dump_count + 1)) && echo "[RESTORE] MySQL/MariaDB dump -> $cname" || echo "[WARN] MySQL dump failed for $cname"
+              dump_count=$((dump_count + 1))
+              (
+                cname=$(basename "$dump" .sql)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && exit 0
+                if sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
+                  root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$root_pw" ]; then
+                    for _ in $(seq 1 25); do
+                      if sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-admin ping -uroot --silent 2>/dev/null || MYSQL_PWD='$root_pw' mysqladmin ping -uroot --silent 2>/dev/null"; then
+                        break
+                      fi
+                      sleep 1
+                    done
+                    sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" && echo "[RESTORE] MySQL/MariaDB dump -> $cname" || echo "[WARN] MySQL dump failed for $cname"
+                  fi
+                elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
+                  pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  pg_db=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_DB=' | head -n1 | cut -d= -f2- || true)
+                  [ -z "$pg_user" ] && pg_user="postgres"
+                  [ -z "$pg_db" ] && pg_db="$pg_user"
+                  for _ in $(seq 1 25); do
+                    sudo docker exec "$cid" pg_isready -U "$pg_user" >/dev/null 2>&1 && break
+                    sleep 1
+                  done
+                  sudo docker exec -i "$cid" psql -U "$pg_user" -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${pg_db}' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
+                  sudo docker exec -i "$cid" psql -U "$pg_user" -d "$pg_db" < "$dump" >/dev/null && echo "[RESTORE] Postgres dump -> $cname ($pg_db)" || echo "[WARN] Postgres dump failed for $cname"
                 fi
-              elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
-                pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                pg_db=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_DB=' | head -n1 | cut -d= -f2- || true)
-                [ -z "$pg_user" ] && pg_user="postgres"
-                [ -z "$pg_db" ] && pg_db="$pg_user"
-                sudo docker exec -i "$cid" psql -U "$pg_user" -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${pg_db}' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
-                sudo docker exec -i "$cid" psql -U "$pg_user" -d "$pg_db" < "$dump" && dump_count=$((dump_count + 1)) && echo "[RESTORE] Postgres dump -> $cname ($pg_db)" || echo "[WARN] Postgres dump failed for $cname"
-              fi
+              ) &
             done
             for mdump in /tmp/restore/app_dumps/*.mongo.archive; do
               [ -s "$mdump" ] || continue
-              cname=$(basename "$mdump" .mongo.archive)
-              cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
-              [ -z "$cid" ] && continue
-              if sudo docker exec "$cid" sh -c 'command -v mongorestore >/dev/null 2>&1'; then
-                sudo docker exec -i "$cid" mongorestore --drop --archive < "$mdump" && dump_count=$((dump_count + 1)) && echo "[RESTORE] MongoDB dump -> $cname" || echo "[WARN] MongoDB dump failed for $cname"
-              fi
+              dump_count=$((dump_count + 1))
+              (
+                cname=$(basename "$mdump" .mongo.archive)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && exit 0
+                if sudo docker exec "$cid" sh -c 'command -v mongorestore >/dev/null 2>&1'; then
+                  for _ in $(seq 1 25); do
+                    sudo docker exec "$cid" sh -c 'mongosh --quiet --eval "db.runCommand({ping:1})" >/dev/null 2>&1 || mongo --quiet --eval "db.runCommand({ping:1})" >/dev/null 2>&1' && break
+                    sleep 1
+                  done
+                  sudo docker exec -i "$cid" mongorestore --drop --archive < "$mdump" >/dev/null 2>&1 && echo "[RESTORE] MongoDB dump -> $cname" || echo "[WARN] MongoDB dump failed for $cname"
+                fi
+              ) &
             done
+            wait
           fi
 
+          # Parallel restart of compose apps so restored files & DBs are cleanly loaded
           if [ -d /etc/dokploy/compose ]; then
             for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
               cdir=$(dirname "$cfile")
               proj_name=$(basename "$(dirname "$cdir")")
-              (cd "$cdir" && sudo docker compose -p "$proj_name" restart) || true
+              (cd "$cdir" && sudo docker compose -p "$proj_name" restart) >/dev/null 2>&1 &
             done
+            wait
           fi
 
           sudo rm -rf /tmp/restore
-          echo "=== RESTORE REPORT: volumes=${vol_count}, anon=${anon_count}, diffs=${diff_count}, db_dumps=${dump_count} ==="
+          t_end=$(date +%s)
+          echo "=== FAST RESTORE COMPLETE in $((t_end - t_start))s: volumes=${vol_count}, anon=${anon_count}, diffs=${diff_count}, db_dumps=${dump_count} ==="
 
-      - name: Start Cloudflare Named Tunnel, Auto-Router & 5m Universal Backup
+      - name: Start Cloudflare Named Tunnel, Auto-Router & Realtime + 5m Sync
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           ROOT_DOMAIN: ${{ inputs.domain }}
@@ -412,7 +470,7 @@ jobs:
           }
 
           start_tunnel
-          sleep 4
+          sleep 3
 
           PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
           echo "=========================================================="
@@ -427,6 +485,132 @@ jobs:
             echo "| :--- | :--- | :--- |"
             echo "| **Dokploy Panel** | ${PANEL_URL} | \`127.0.0.1:3000\` |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+          # Shared zero-freeze parallel backup script (used by realtime sync, 5m sync, and shutdown)
+          cat << 'BKEOF' > /tmp/run_backup.sh
+          #!/usr/bin/env bash
+          set -u
+          REASON="${1:-sync}"
+          [ "${ENABLE_SYNC:-false}" = "true" ] || exit 0
+          [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ] || exit 0
+
+          exec 9>/tmp/cf_router/backup.lock
+          if [ "$REASON" = "shutdown" ]; then
+            flock 9
+          elif ! flock -n 9; then
+            touch /tmp/cf_router/rt_dirty
+            exit 0
+          fi
+
+          do_snapshot() {
+            local why="$1"
+            local t0
+            t0=$(date +%s)
+            echo "[SYNC-BACKUP:${why}] Creating zero-freeze snapshot for $GH_REPO..."
+            sudo rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes /tmp/backup_stage/vol_labels /tmp/backup_stage/app_dumps /tmp/backup_stage/host_binds/root /tmp/backup_stage/anon_volumes /tmp/backup_stage/container_diffs
+
+            PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+            if [ -n "$PG_CID" ]; then
+              sudo docker exec "$PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists --no-owner --no-acl > /tmp/backup_stage/dokploy_db.sql 2>/dev/null || true
+            fi
+
+            local app_cids=()
+            for cid in $(sudo docker ps -q 2>/dev/null); do
+              cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
+              [ -z "$cname" ] && continue
+              [[ "$cname" == dokploy* ]] && continue
+              [[ "$cname" == "cf-auto-proxy" ]] && continue
+              app_cids+=("$cid")
+
+              (
+                if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1'; then
+                  root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$root_pw" ]; then
+                    sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
+                  fi
+                elif sudo docker exec "$cid" sh -c 'command -v pg_dump >/dev/null 2>&1'; then
+                  pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  pg_db=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_DB=' | head -n1 | cut -d= -f2- || true)
+                  [ -z "$pg_user" ] && pg_user="postgres"
+                  [ -z "$pg_db" ] && pg_db="$pg_user"
+                  sudo docker exec "$cid" pg_dump -U "$pg_user" -d "$pg_db" --clean --if-exists --no-owner --no-acl > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
+                elif sudo docker exec "$cid" sh -c 'command -v mongodump >/dev/null 2>&1'; then
+                  sudo docker exec "$cid" mongodump --archive > "/tmp/backup_stage/app_dumps/${cname}.mongo.archive" 2>/dev/null || true
+                elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
+                  sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
+                fi
+
+                sudo docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{printf "%s|%s|%s\n" .Name .Destination .Source}}{{end}}{{end}}' "$cid" 2>/dev/null | while IFS='|' read -r mname mdest msrc; do
+                  [[ "$mname" =~ ^[0-9a-f]{64}$ ]] || continue
+                  [ -d "$msrc" ] || continue
+                  safe_dest=$(echo "$mdest" | tr '/' '_')
+                  sudo mkdir -p "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/data"
+                  echo "$mdest" | sudo tee "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/dest.txt" >/dev/null
+                  sudo rsync -a --numeric-ids "${msrc}/" "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/data/" 2>/dev/null || true
+                done
+
+                diff_list=$(sudo docker diff "$cid" 2>/dev/null | awk '$1=="A" || $1=="C" {print $2}' | grep -vE '^/(tmp|var/tmp|var/cache|var/log|run|proc|sys|dev)(/|$)' | head -n 500 || true)
+                if [ -n "$diff_list" ]; then
+                  echo "$diff_list" | sudo docker exec -i "$cid" sh -c 'tar -cpf - -T - 2>/dev/null || true' > "/tmp/backup_stage/container_diffs/${cname}.tar" 2>/dev/null || true
+                  [ -s "/tmp/backup_stage/container_diffs/${cname}.tar" ] || sudo rm -f "/tmp/backup_stage/container_diffs/${cname}.tar"
+                fi
+              ) &
+            done
+            wait
+
+            if [ "$why" = "shutdown" ] && [ -d /etc/dokploy/compose ]; then
+              for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
+                cdir=$(dirname "$cfile")
+                proj_name=$(basename "$(dirname "$cdir")")
+                (cd "$cdir" && sudo docker compose -p "$proj_name" stop) >/dev/null 2>&1 || true
+              done
+            fi
+
+            sync
+            sudo rsync -a --numeric-ids /etc/dokploy/ /tmp/backup_stage/etc_dokploy/ 2>/dev/null || true
+
+            for vdir in /var/lib/docker/volumes/*; do
+              [ -d "$vdir" ] || continue
+              vname=$(basename "$vdir")
+              [[ "$vname" == dokploy-postgres* ]] && continue
+              [[ "$vname" == "metadata.db" ]] && continue
+              [[ "$vname" =~ ^[0-9a-f]{64}$ ]] && continue
+              (
+                sudo docker volume inspect --format '{{range $k, $v := .Labels}}{{println $k "=" $v}}{{end}}' "$vname" 2>/dev/null | sed 's/ = /=/' > "/tmp/backup_stage/vol_labels/${vname}.txt" || true
+                sudo rsync -a --numeric-ids "${vdir}/" "/tmp/backup_stage/docker_volumes/${vname}/" 2>/dev/null || true
+              ) &
+            done
+            wait
+
+            for cid in "${app_cids[@]+"${app_cids[@]}"}"; do
+              for bpath in $(sudo docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$cid" 2>/dev/null); do
+                case "$bpath" in
+                  ""|/etc/dokploy*|/var/run/docker.sock|/sys*|/proc*|/dev*|/tmp*) continue ;;
+                esac
+                [ -e "$bpath" ] || continue
+                sudo mkdir -p "/tmp/backup_stage/host_binds/root$(dirname "$bpath")"
+                sudo rsync -a --numeric-ids "$bpath" "/tmp/backup_stage/host_binds/root$(dirname "$bpath")/" 2>/dev/null || true
+              done
+            done
+
+            sudo rm -f /tmp/dokploy-backup.tar.zst
+            sudo tar -I "zstd -T0 -3" -cpf /tmp/dokploy-backup.tar.zst -C /tmp/backup_stage . 2>/dev/null
+            sudo rm -rf /tmp/backup_stage
+
+            python3 /tmp/gh_release_sync.py upload /tmp/dokploy-backup.tar.zst
+            sudo rm -f /tmp/dokploy-backup.tar.zst
+            local t1
+            t1=$(date +%s)
+            echo "[SYNC-BACKUP:${why}] Done in $((t1 - t0))s."
+          }
+
+          do_snapshot "$REASON"
+          if [ -f /tmp/cf_router/rt_dirty ]; then
+            rm -f /tmp/cf_router/rt_dirty
+            do_snapshot "realtime-queued"
+          fi
+          BKEOF
+          chmod +x /tmp/run_backup.sh
 
           discover_app_hosts() {
             {
@@ -528,8 +712,8 @@ jobs:
               f.write(nginx_conf)
           PYEOF
 
-            if sudo docker exec cf-auto-proxy nginx -t; then
-              sudo docker exec cf-auto-proxy nginx -s reload
+            if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
+              sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1
               echo "$hosts_hash" > /tmp/cf_router/last_hash
 
               while IFS=$'\t' read -r orig pub; do
@@ -613,91 +797,29 @@ jobs:
             done
           }
 
-          run_backup() {
-            [ "$ENABLE_SYNC" = "true" ] || return 0
-            [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] || return 0
-            echo "[SYNC-BACKUP] Creating enterprise snapshot for $GH_REPO..."
-            sudo rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes /tmp/backup_stage/vol_labels /tmp/backup_stage/app_dumps /tmp/backup_stage/host_binds/root /tmp/backup_stage/anon_volumes /tmp/backup_stage/container_diffs
-
-            PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
-            if [ -n "$PG_CID" ]; then
-              sudo docker exec "$PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists --no-owner --no-acl > /tmp/backup_stage/dokploy_db.sql 2>/dev/null || true
-            fi
-
-            local app_cids=()
-            for cid in $(sudo docker ps -q 2>/dev/null); do
-              cname=$(sudo docker inspect --format '{{.Name}}' "$cid" | sed 's|^/||')
-              [[ "$cname" == dokploy* ]] && continue
-              [[ "$cname" == "cf-auto-proxy" ]] && continue
-              app_cids+=("$cid")
-
-              # Online DB dumps (MySQL/MariaDB, Postgres, MongoDB, Redis BGSAVE)
-              if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1'; then
-                root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                if [ -n "$root_pw" ]; then
-                  sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
-                fi
-              elif sudo docker exec "$cid" sh -c 'command -v pg_dump >/dev/null 2>&1'; then
-                pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                pg_db=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_DB=' | head -n1 | cut -d= -f2- || true)
-                [ -z "$pg_user" ] && pg_user="postgres"
-                [ -z "$pg_db" ] && pg_db="$pg_user"
-                sudo docker exec "$cid" pg_dump -U "$pg_user" -d "$pg_db" --clean --if-exists --no-owner --no-acl > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
-              elif sudo docker exec "$cid" sh -c 'command -v mongodump >/dev/null 2>&1'; then
-                sudo docker exec "$cid" mongodump --archive > "/tmp/backup_stage/app_dumps/${cname}.mongo.archive" 2>/dev/null || true
-              elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
-                sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
-              fi
-
-              # Anonymous Docker volumes (64-char hex)
-              sudo docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name "|" .Destination "|" .Source}}{{end}}{{end}}' "$cid" 2>/dev/null | while IFS='|' read -r mname mdest msrc; do
-                [[ "$mname" =~ ^[0-9a-f]{64}$ ]] || continue
-                [ -d "$msrc" ] || continue
-                safe_dest=$(echo "$mdest" | tr '/' '_')
-                sudo mkdir -p "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/data"
-                echo "$mdest" | sudo tee "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/dest.txt" >/dev/null
-                sudo rsync -a --numeric-ids "${msrc}/" "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/data/" 2>/dev/null || true
-              done
-
-              # Container writable-layer diff (files created/edited inside container outside volumes)
-              diff_list=$(sudo docker diff "$cid" 2>/dev/null | awk '$1=="A" || $1=="C" {print $2}' | grep -vE '^/(tmp|var/tmp|var/cache|var/log|run|proc|sys|dev)(/|$)' | head -n 500 || true)
-              if [ -n "$diff_list" ]; then
-                echo "$diff_list" | sudo docker exec -i "$cid" sh -c 'tar -cpf - -T - 2>/dev/null || true' > "/tmp/backup_stage/container_diffs/${cname}.tar" 2>/dev/null || true
-                [ -s "/tmp/backup_stage/container_diffs/${cname}.tar" ] || sudo rm -f "/tmp/backup_stage/container_diffs/${cname}.tar"
-              fi
-            done
-
-            sync
-            sudo rsync -a --numeric-ids /etc/dokploy/ /tmp/backup_stage/etc_dokploy/ 2>/dev/null || true
-
-            for vdir in /var/lib/docker/volumes/*; do
-              [ -d "$vdir" ] || continue
-              vname=$(basename "$vdir")
-              [[ "$vname" == dokploy-postgres* ]] && continue
-              [[ "$vname" == "metadata.db" ]] && continue
-              [[ "$vname" =~ ^[0-9a-f]{64}$ ]] && continue
-              sudo docker volume inspect --format '{{range $k, $v := .Labels}}{{println $k "=" $v}}{{end}}' "$vname" 2>/dev/null | sed 's/ = /=/' > "/tmp/backup_stage/vol_labels/${vname}.txt" || true
-              sudo rsync -a --numeric-ids "${vdir}/" "/tmp/backup_stage/docker_volumes/${vname}/" 2>/dev/null || true
-            done
-
-            for cid in "${app_cids[@]}"; do
-              for bpath in $(sudo docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$cid" 2>/dev/null); do
-                case "$bpath" in
-                  ""|/etc/dokploy*|/var/run/docker.sock|/sys*|/proc*|/dev*|/tmp*) continue ;;
-                esac
-                [ -e "$bpath" ] || continue
-                sudo mkdir -p "/tmp/backup_stage/host_binds/root$(dirname "$bpath")"
-                sudo rsync -a --numeric-ids "$bpath" "/tmp/backup_stage/host_binds/root$(dirname "$bpath")/" 2>/dev/null || true
-              done
-            done
-
-            sudo rm -f /tmp/dokploy-backup.tar.gz
-            sudo tar -czpf /tmp/dokploy-backup.tar.gz -C /tmp/backup_stage . 2>/dev/null
-            sudo rm -rf /tmp/backup_stage
-
-            python3 /tmp/gh_release_sync.py upload /tmp/dokploy-backup.tar.gz
-            sudo rm -f /tmp/dokploy-backup.tar.gz
+          get_struct_hash() {
+            {
+              sudo docker ps -a --format '{{.Names}}:{{.State}}' 2>/dev/null | sort
+              sudo docker volume ls -q 2>/dev/null | sort
+              sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null | sort
+            } | sha256sum | awk '{print $1}'
           }
+
+          # Start real-time Docker event watcher (instant add/delete detection)
+          if [ "$ENABLE_SYNC" = "true" ]; then
+            get_struct_hash > /tmp/cf_router/last_struct_hash
+            (
+              sudo docker events --filter 'type=container' --filter 'type=volume' --filter 'type=service' --format '{{.Type}}|{{.Action}}|{{.Actor.Attributes.name}}' 2>/dev/null | while IFS='|' read -r etype eact ename; do
+                case "$eact" in
+                  create|start|destroy|die|remove|update)
+                    [[ "$ename" == "cf-auto-proxy" ]] && continue
+                    date +%s > /tmp/cf_router/rt_pending
+                    echo "[REALTIME-WATCH] Detected ${etype}:${eact} (${ename:-unnamed})"
+                    ;;
+                esac
+              done
+            ) &
+          fi
 
           DURATION="$DURATION_INPUT"
           if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -gt 350 ]; then
@@ -706,10 +828,10 @@ jobs:
           TOTAL_SECONDS=$((DURATION * 60))
           ELAPSED=0
 
-          echo "Watchdog active for ${DURATION} minutes..."
+          echo "Watchdog active for ${DURATION} minutes (Realtime Add/Delete Sync + 5m Content Sync)..."
           while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
-            sleep 15
-            ELAPSED=$((ELAPSED + 15))
+            sleep 3
+            ELAPSED=$((ELAPSED + 3))
 
             CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
             if [ -z "$CF_PID" ] || ! kill -0 "$CF_PID" 2>/dev/null; then
@@ -720,9 +842,27 @@ jobs:
             sync_app_routes || true
             auto_patch_wordpress || true
 
-            if [ $((ELAPSED % 300)) -eq 0 ]; then
-              echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing backup to $GH_REPO..."
-              run_backup || true
+            if [ "$ENABLE_SYNC" = "true" ]; then
+              cur_struct=$(get_struct_hash)
+              if [ -f /tmp/cf_router/last_struct_hash ] && [ "$cur_struct" != "$(cat /tmp/cf_router/last_struct_hash)" ]; then
+                echo "$cur_struct" > /tmp/cf_router/last_struct_hash
+                date +%s > /tmp/cf_router/rt_pending
+              fi
+
+              if [ -f /tmp/cf_router/rt_pending ]; then
+                now_ts=$(date +%s)
+                pend_ts=$(cat /tmp/cf_router/rt_pending 2>/dev/null || echo "$now_ts")
+                if [ $((now_ts - pend_ts)) -ge 8 ]; then
+                  rm -f /tmp/cf_router/rt_pending
+                  echo "[REALTIME-SYNC] App/DB add or delete settled — syncing snapshot immediately..."
+                  /tmp/run_backup.sh "realtime" &
+                fi
+              fi
+
+              if [ $((ELAPSED % 300)) -eq 0 ]; then
+                echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing periodic content backup to $GH_REPO..."
+                /tmp/run_backup.sh "5m-periodic" &
+              fi
             fi
           done
           echo "Requested duration (${DURATION}m) reached. Shutting down."
@@ -730,6 +870,7 @@ jobs:
       - name: Final Backup Before Shutdown (to Private Repo)
         if: ${{ always() && inputs.enable_backup_sync }}
         env:
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
         run: |
@@ -737,78 +878,8 @@ jobs:
             echo "[WARN] BACKUP_GH_TOKEN or BACKUP_REPO secret is missing. Skipping final backup."
             exit 0
           fi
-          echo "Running final enterprise backup to $GH_REPO..."
-          sudo rm -rf /tmp/backup_stage && mkdir -p /tmp/backup_stage/etc_dokploy /tmp/backup_stage/docker_volumes /tmp/backup_stage/vol_labels /tmp/backup_stage/app_dumps /tmp/backup_stage/host_binds/root /tmp/backup_stage/anon_volumes /tmp/backup_stage/container_diffs
-          PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
-          if [ -n "$PG_CID" ]; then
-            sudo docker exec "$PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists --no-owner --no-acl > /tmp/backup_stage/dokploy_db.sql 2>/dev/null || true
+          if [ -x /tmp/run_backup.sh ]; then
+            /tmp/run_backup.sh "shutdown" || true
+          else
+            echo "[WARN] Backup script not initialized (failed before watchdog)."
           fi
-          app_cids=()
-          for cid in $(sudo docker ps -q 2>/dev/null); do
-            cname=$(sudo docker inspect --format '{{.Name}}' "$cid" | sed 's|^/||')
-            [[ "$cname" == dokploy* ]] && continue
-            [[ "$cname" == "cf-auto-proxy" ]] && continue
-            app_cids+=("$cid")
-            if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1'; then
-              root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-              if [ -n "$root_pw" ]; then
-                sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
-              fi
-            elif sudo docker exec "$cid" sh -c 'command -v pg_dump >/dev/null 2>&1'; then
-              pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-              pg_db=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_DB=' | head -n1 | cut -d= -f2- || true)
-              [ -z "$pg_user" ] && pg_user="postgres"
-              [ -z "$pg_db" ] && pg_db="$pg_user"
-              sudo docker exec "$cid" pg_dump -U "$pg_user" -d "$pg_db" --clean --if-exists --no-owner --no-acl > "/tmp/backup_stage/app_dumps/${cname}.sql" 2>/dev/null || true
-            elif sudo docker exec "$cid" sh -c 'command -v mongodump >/dev/null 2>&1'; then
-              sudo docker exec "$cid" mongodump --archive > "/tmp/backup_stage/app_dumps/${cname}.mongo.archive" 2>/dev/null || true
-            elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
-              sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
-            fi
-            sudo docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name "|" .Destination "|" .Source}}{{end}}{{end}}' "$cid" 2>/dev/null | while IFS='|' read -r mname mdest msrc; do
-              [[ "$mname" =~ ^[0-9a-f]{64}$ ]] || continue
-              [ -d "$msrc" ] || continue
-              safe_dest=$(echo "$mdest" | tr '/' '_')
-              sudo mkdir -p "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/data"
-              echo "$mdest" | sudo tee "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/dest.txt" >/dev/null
-              sudo rsync -a --numeric-ids "${msrc}/" "/tmp/backup_stage/anon_volumes/${cname}/${safe_dest}/data/" 2>/dev/null || true
-            done
-            diff_list=$(sudo docker diff "$cid" 2>/dev/null | awk '$1=="A" || $1=="C" {print $2}' | grep -vE '^/(tmp|var/tmp|var/cache|var/log|run|proc|sys|dev)(/|$)' | head -n 500 || true)
-            if [ -n "$diff_list" ]; then
-              echo "$diff_list" | sudo docker exec -i "$cid" sh -c 'tar -cpf - -T - 2>/dev/null || true' > "/tmp/backup_stage/container_diffs/${cname}.tar" 2>/dev/null || true
-              [ -s "/tmp/backup_stage/container_diffs/${cname}.tar" ] || sudo rm -f "/tmp/backup_stage/container_diffs/${cname}.tar"
-            fi
-          done
-          if [ -d /etc/dokploy/compose ]; then
-            for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
-              cdir=$(dirname "$cfile")
-              proj_name=$(basename "$(dirname "$cdir")")
-              (cd "$cdir" && sudo docker compose -p "$proj_name" stop) || true
-            done
-          fi
-          sync
-          sudo rsync -a --numeric-ids /etc/dokploy/ /tmp/backup_stage/etc_dokploy/ 2>/dev/null || true
-          for vdir in /var/lib/docker/volumes/*; do
-            [ -d "$vdir" ] || continue
-            vname=$(basename "$vdir")
-            [[ "$vname" == dokploy-postgres* ]] && continue
-            [[ "$vname" == "metadata.db" ]] && continue
-            [[ "$vname" =~ ^[0-9a-f]{64}$ ]] && continue
-            sudo docker volume inspect --format '{{range $k, $v := .Labels}}{{println $k "=" $v}}{{end}}' "$vname" 2>/dev/null | sed 's/ = /=/' > "/tmp/backup_stage/vol_labels/${vname}.txt" || true
-            sudo rsync -a --numeric-ids "${vdir}/" "/tmp/backup_stage/docker_volumes/${vname}/" 2>/dev/null || true
-          done
-          for cid in "${app_cids[@]}"; do
-            for bpath in $(sudo docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$cid" 2>/dev/null); do
-              case "$bpath" in
-                ""|/etc/dokploy*|/var/run/docker.sock|/sys*|/proc*|/dev*|/tmp*) continue ;;
-              esac
-              [ -e "$bpath" ] || continue
-              sudo mkdir -p "/tmp/backup_stage/host_binds/root$(dirname "$bpath")"
-              sudo rsync -a --numeric-ids "$bpath" "/tmp/backup_stage/host_binds/root$(dirname "$bpath")/" 2>/dev/null || true
-            done
-          done
-          sudo rm -f /tmp/dokploy-backup.tar.gz
-          sudo tar -czpf /tmp/dokploy-backup.tar.gz -C /tmp/backup_stage . 2>/dev/null
-          sudo rm -rf /tmp/backup_stage
-          python3 /tmp/gh_release_sync.py upload /tmp/dokploy-backup.tar.gz || true
-          sudo rm -f /tmp/dokploy-backup.tar.gz
