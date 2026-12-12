@@ -33,6 +33,20 @@ on:
         required: true
         default: true
         type: boolean
+      restore_snapshot:
+        description: 'Snapshot to restore: latest, prev-1, or prev-2 (rollback)'
+        required: true
+        default: 'latest'
+        type: choice
+        options:
+          - latest
+          - prev-1
+          - prev-2
+      auto_renew:
+        description: '24/7 Auto-Renewal: automatically trigger next session before shutdown'
+        required: true
+        default: true
+        type: boolean
 
 jobs:
   dokploy:
@@ -47,6 +61,11 @@ jobs:
           FREE_DISK: ${{ inputs.free_disk_space }}
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RESTORE_VER: ${{ inputs.restore_snapshot }}
+          RESTORE_VER: ${{ inputs.restore_snapshot }}
         run: |
           t0=$(date +%s)
 
@@ -66,7 +85,14 @@ jobs:
           done
 
           cat << 'PYEOF' > /tmp/gh_release_sync.py
-          import glob, json, os, subprocess, sys
+          import concurrent.futures, glob, json, os, shutil, subprocess, sys
+
+          MAX_PARTS_PER_REPO = 4  # 4 x 1.8 GB = ~7.2 GB per private repo
+          TAG_MAP = {"latest": "dokploy-full-snapshot", "prev-1": "dokploy-full-prev-1", "prev-2": "dokploy-full-prev-2"}
+          TAG = TAG_MAP.get(os.environ.get("RESTORE_VER", "latest"), "dokploy-full-snapshot")
+          PREFIX = "dokploy-full.tar.zst."
+          REL_TITLE = "Dokploy Full-Engine Snapshot"
+          REL_BODY = "Complete /var/lib/docker + /etc/dokploy snapshot"
 
           def resolve_via_public_dns(host):
               for dns in ("1.1.1.1", "8.8.8.8"):
@@ -77,13 +103,17 @@ jobs:
                           return line
               return None
 
+          _DNS_OPTS = None
           def curl_opts():
-              opts = []
-              for h in ("api.github.com", "uploads.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
-                  ip = resolve_via_public_dns(h)
-                  if ip:
-                      opts.extend(["--resolve", f"{h}:443:{ip}"])
-              return opts
+              global _DNS_OPTS
+              if _DNS_OPTS is None:
+                  opts = []
+                  for h in ("api.github.com", "uploads.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+                      ip = resolve_via_public_dns(h)
+                      if ip:
+                          opts.extend(["--resolve", f"{h}:443:{ip}"])
+                  _DNS_OPTS = opts
+              return _DNS_OPTS
 
           def api_req(method, url, token, data=None, file_path=None, accept="application/vnd.github+json"):
               cmd = ["curl", "-fsSL", "--http2", "-X", method, "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
@@ -95,73 +125,266 @@ jobs:
               cmd.append(url)
               return subprocess.run(cmd, capture_output=True, text=True)
 
+          def shard_repo(base_repo, shard_idx):
+              return base_repo if shard_idx == 0 else f"{base_repo}-{shard_idx + 1}"
+
+          def ensure_repo(target_repo, base_repo, token):
+              r = api_req("GET", f"https://api.github.com/repos/{target_repo}", token)
+              if r.returncode == 0:
+                  return target_repo
+              if target_repo == base_repo:
+                  return base_repo
+              owner, rname = target_repo.split("/", 1)
+              u = api_req("GET", "https://api.github.com/user", token)
+              is_user = False
+              if u.returncode == 0:
+                  is_user = json.loads(u.stdout).get("login", "").lower() == owner.lower()
+              endpoint = "https://api.github.com/user/repos" if is_user else f"https://api.github.com/orgs/{owner}/repos"
+              cr = api_req("POST", endpoint, token, data={"name": rname, "private": True, "auto_init": True, "description": "Auto-created backup shard"})
+              if cr.returncode == 0:
+                  print(f"[AUTO-REPO] Created private backup repo: {target_repo}")
+                  return target_repo
+              print(f"[WARN] Could not auto-create {target_repo} (token needs repo-create permission); using {base_repo}.")
+              return base_repo
+
+          def get_or_create_release(target_repo, token, tag_name=None):
+              t = tag_name or TAG
+              r = api_req("GET", f"https://api.github.com/repos/{target_repo}/releases/tags/{t}", token)
+              if r.returncode == 0:
+                  return json.loads(r.stdout)
+              cr = api_req("POST", f"https://api.github.com/repos/{target_repo}/releases", token, data={"tag_name": t, "name": f"{REL_TITLE} ({t})", "body": REL_BODY})
+              if cr.returncode != 0:
+                  print(f"[ERROR] Failed to create release in {target_repo}: {cr.stderr.strip()}")
+                  sys.exit(1)
+              return json.loads(cr.stdout)
+
+          def download_asset(asset_url, out_p, token):
+              cmd = ["curl", "-fsSL", "--http2", "-L", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream", "-o", out_p]
+              cmd.extend(curl_opts())
+              cmd.append(asset_url)
+              dl = subprocess.run(cmd, capture_output=True, text=True)
+              if dl.returncode != 0:
+                  raise RuntimeError(f"Failed downloading {os.path.basename(out_p)}: {dl.stderr}")
+              return os.path.getsize(out_p)
+
+          def upload_files_to_tag(base_repo, token, tag_name, files):
+              rel_cache = {}
+              base_rel = get_or_create_release(base_repo, token, tag_name)
+              rel_cache[base_repo] = base_rel
+              uploaded_parts = []
+              total = 0
+              for idx, fpath in enumerate(sorted(files)):
+                  bname = os.path.basename(fpath)
+                  desired_repo = shard_repo(base_repo, idx // MAX_PARTS_PER_REPO)
+                  actual_repo = ensure_repo(desired_repo, base_repo, token)
+                  if actual_repo not in rel_cache:
+                      rel_cache[actual_repo] = get_or_create_release(actual_repo, token, tag_name)
+                  rel = rel_cache[actual_repo]
+                  for a in rel.get("assets", []):
+                      if a["name"] == f"new_{bname}":
+                          api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
+                  up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel['id']}/assets?name=new_{bname}"
+                  up = api_req("POST", up_url, token, file_path=fpath)
+                  if up.returncode != 0:
+                      return False
+                  aid = json.loads(up.stdout)["id"]
+                  sz = os.path.getsize(fpath)
+                  uploaded_parts.append({"name": bname, "repo": actual_repo, "size": sz, "asset_id": aid})
+                  total += sz
+              for trepo, rel in rel_cache.items():
+                  for a in rel.get("assets", []):
+                      if a["name"].startswith(PREFIX) or a["name"] == "manifest.json":
+                          api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
+              for p in uploaded_parts:
+                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"], "label": p["name"]})
+              mpath = f"/tmp/_m_{tag_name}.json"
+              with open(mpath, "w") as mf:
+                  json.dump({"version": 3, "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in uploaded_parts]}, mf)
+              api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=manifest.json", token, file_path=mpath)
+              os.remove(mpath)
+              return True
+
           mode = sys.argv[1]
-          repo = os.environ["GH_REPO"]
+          base_repo = os.environ["GH_REPO"]
           token = os.environ["GH_TOKEN"]
-          tag = "dokploy-full-snapshot"
           target_dir = sys.argv[2]
 
           if mode == "download":
-              r = api_req("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}", token)
+              dl_tag = TAG_MAP.get(os.environ.get("RESTORE_VER", "latest"), "dokploy-full-snapshot")
+              r = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{dl_tag}", token)
               if r.returncode != 0:
-                  print(f"No release '{tag}' found yet in {repo} (fresh run).")
+                  print(f"No release '{dl_tag}' found yet in {base_repo} (fresh run).")
                   sys.exit(2)
               rel = json.loads(r.stdout)
-              assets = sorted([a for a in rel.get("assets", []) if a["name"].startswith("dokploy-full.tar.zst.")], key=lambda x: x["name"])
-              if not assets:
+              manifest_asset = next((a for a in rel.get("assets", []) if a["name"] == "manifest.json"), None)
+              tasks = []
+              os.makedirs(target_dir, exist_ok=True)
+              if manifest_asset:
+                  mpath = os.path.join(target_dir, "_manifest.json")
+                  download_asset(manifest_asset["url"], mpath, token)
+                  with open(mpath, "r") as mf:
+                      manifest = json.load(mf)
+                  os.remove(mpath)
+                  rel_cache = {base_repo: rel}
+                  for part in manifest.get("parts", []):
+                      prepo = part["repo"]
+                      if prepo not in rel_cache:
+                          rr = api_req("GET", f"https://api.github.com/repos/{prepo}/releases/tags/{dl_tag}", token)
+                          if rr.returncode != 0:
+                              print(f"[ERROR] Missing shard release in {prepo}")
+                              sys.exit(1)
+                          rel_cache[prepo] = json.loads(rr.stdout)
+                      asset = next((a for a in rel_cache[prepo].get("assets", []) if a["name"] == part["name"]), None)
+                      if not asset:
+                          print(f"[ERROR] Missing part {part['name']} in {prepo}")
+                          sys.exit(1)
+                      tasks.append((asset["url"], os.path.join(target_dir, part["name"])))
+              else:
+                  assets = sorted([a for a in rel.get("assets", []) if a["name"].startswith(PREFIX)], key=lambda x: x["name"])
+                  tasks = [(a["url"], os.path.join(target_dir, a["name"])) for a in assets]
+
+              if not tasks:
                   print("No snapshot parts found in release (fresh run).")
                   sys.exit(2)
-              os.makedirs(target_dir, exist_ok=True)
+
               total = 0
-              for a in assets:
-                  out_p = os.path.join(target_dir, a["name"])
-                  cmd = ["curl", "-fsSL", "--http2", "-L", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream", "-o", out_p]
-                  cmd.extend(curl_opts())
-                  cmd.append(a["url"])
-                  dl = subprocess.run(cmd, capture_output=True, text=True)
-                  if dl.returncode != 0:
-                      print(f"[ERROR] Failed downloading {a['name']}: {dl.stderr}")
-                      sys.exit(1)
-                  total += os.path.getsize(out_p)
-              print(f"Downloaded {len(assets)} snapshot part(s) ({total:,} bytes total)")
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                  futs = [ex.submit(download_asset, u, p, token) for u, p in tasks]
+                  for fut in concurrent.futures.as_completed(futs):
+                      total += fut.result()
+              print(f"Downloaded {len(tasks)} snapshot part(s) from '{dl_tag}' ({total:,} bytes total)")
               sys.exit(0)
 
-          elif mode == "upload":
-              parts = sorted(glob.glob(os.path.join(target_dir, "dokploy-full.tar.zst.*")))
+          elif mode == "rotate_history":
+              if not os.path.isdir(target_dir):
+                  sys.exit(0)
+              parts = sorted(glob.glob(os.path.join(target_dir, f"{PREFIX}*")))
               if not parts:
-                  print("[ERROR] No snapshot parts to upload!")
+                  shutil.rmtree(target_dir, ignore_errors=True)
+                  sys.exit(0)
+              p1_dir = "/tmp/_prev1_dl"
+              r1 = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{TAG_MAP['prev-1']}", token)
+              if r1.returncode == 0:
+                  rel1 = json.loads(r1.stdout)
+                  os.makedirs(p1_dir, exist_ok=True)
+                  ma1 = next((a for a in rel1.get("assets", []) if a["name"] == "manifest.json"), None)
+                  p1_tasks = []
+                  if ma1:
+                      mp1 = os.path.join(p1_dir, "_m.json")
+                      download_asset(ma1["url"], mp1, token)
+                      with open(mp1, "r") as f:
+                          m1 = json.load(f)
+                      os.remove(mp1)
+                      rc1 = {base_repo: rel1}
+                      for pt in m1.get("parts", []):
+                          if pt["repo"] not in rc1:
+                              rr = api_req("GET", f"https://api.github.com/repos/{pt['repo']}/releases/tags/{TAG_MAP['prev-1']}", token)
+                              if rr.returncode == 0:
+                                  rc1[pt["repo"]] = json.loads(rr.stdout)
+                          if pt["repo"] in rc1:
+                              ast = next((a for a in rc1[pt["repo"]].get("assets", []) if a["name"] == pt["name"]), None)
+                              if ast:
+                                  p1_tasks.append((ast["url"], os.path.join(p1_dir, pt["name"])))
+                  if p1_tasks:
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                          for fut in [ex.submit(download_asset, u, p, token) for u, p in p1_tasks]:
+                              fut.result()
+                      upload_files_to_tag(base_repo, token, TAG_MAP["prev-2"], glob.glob(os.path.join(p1_dir, f"{PREFIX}*")))
+                  shutil.rmtree(p1_dir, ignore_errors=True)
+              upload_files_to_tag(base_repo, token, TAG_MAP["prev-1"], parts)
+              shutil.rmtree(target_dir, ignore_errors=True)
+              print("[ROLLBACK] Archived prev-1 & prev-2 rollback snapshots in background.")
+
+          elif mode == "upload_stream":
+              os.makedirs(target_dir, exist_ok=True)
+              chunk_limit = 1800 * 1024 * 1024
+              rel_cache = {}
+              old_manifest_repos = set()
+              base_rel = get_or_create_release(base_repo, token, TAG_MAP["latest"])
+              rel_cache[base_repo] = base_rel
+              m_asset = next((a for a in base_rel.get("assets", []) if a["name"] == "manifest.json"), None)
+              if m_asset:
+                  try:
+                      mpath = os.path.join(target_dir, "_old_manifest.json")
+                      download_asset(m_asset["url"], mpath, token)
+                      with open(mpath, "r") as mf:
+                          for p in json.load(mf).get("parts", []):
+                              old_manifest_repos.add(p["repo"])
+                      os.remove(mpath)
+                  except Exception:
+                      pass
+
+              uploaded_parts = []
+              total = 0
+              idx = 0
+              buf_size = 8 * 1024 * 1024
+              while True:
+                  suffix = chr(97 + (idx // 26) % 26) + chr(97 + idx % 26)
+                  if idx >= 676:
+                      suffix = chr(97 + (idx // 676)) + suffix
+                  bname = f"{PREFIX}{suffix}"
+                  chunk_path = os.path.join(target_dir, bname)
+                  written = 0
+                  with open(chunk_path, "wb") as out_f:
+                      while written < chunk_limit:
+                          to_read = min(buf_size, chunk_limit - written)
+                          data = sys.stdin.buffer.read(to_read)
+                          if not data:
+                              break
+                          out_f.write(data)
+                          written += len(data)
+                  if written == 0:
+                      os.remove(chunk_path)
+                      break
+
+                  desired_repo = shard_repo(base_repo, idx // MAX_PARTS_PER_REPO)
+                  actual_repo = ensure_repo(desired_repo, base_repo, token)
+                  if actual_repo not in rel_cache:
+                      rel_cache[actual_repo] = get_or_create_release(actual_repo, token, TAG_MAP["latest"])
+                  rel = rel_cache[actual_repo]
+
+                  for a in rel.get("assets", []):
+                      if a["name"] == f"new_{bname}":
+                          api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
+
+                  up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel['id']}/assets?name=new_{bname}"
+                  up = api_req("POST", up_url, token, file_path=chunk_path)
+                  os.remove(chunk_path)
+                  if up.returncode != 0:
+                      print(f"[ERROR] Upload failed for {bname} to {actual_repo}: {up.stderr.strip()}")
+                      sys.exit(1)
+                  aid = json.loads(up.stdout)["id"]
+                  uploaded_parts.append({"name": bname, "repo": actual_repo, "size": written, "asset_id": aid})
+                  total += written
+                  idx += 1
+
+              if not uploaded_parts:
+                  print("[ERROR] No snapshot data received!")
                   sys.exit(1)
 
-              r = api_req("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}", token)
-              if r.returncode != 0:
-                  cr = api_req("POST", f"https://api.github.com/repos/{repo}/releases", token, data={"tag_name": tag, "name": "Dokploy Full-Engine Snapshot", "body": "Complete /var/lib/docker + /etc/dokploy snapshot"})
-                  if cr.returncode != 0:
-                      print(f"[ERROR] Failed to create release: {cr.stderr.strip()}")
-                      sys.exit(1)
-                  rel = json.loads(cr.stdout)
-              else:
-                  rel = json.loads(r.stdout)
+              repos_used = set(p["repo"] for p in uploaded_parts)
+              for trepo in repos_used | old_manifest_repos:
+                  if trepo not in rel_cache:
+                      rr = api_req("GET", f"https://api.github.com/repos/{trepo}/releases/tags/{TAG_MAP['latest']}", token)
+                      if rr.returncode != 0:
+                          continue
+                      rel_cache[trepo] = json.loads(rr.stdout)
+                  rel = rel_cache[trepo]
+                  for a in rel.get("assets", []):
+                      if a["name"].startswith(PREFIX) or a["name"] == "manifest.json":
+                          api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
 
-              old_assets = [a for a in rel.get("assets", []) if a["name"].startswith("dokploy-full.tar.zst.")]
-              uploaded_ids = []
-              total = 0
-              for p in parts:
-                  bname = os.path.basename(p)
-                  tmp_name = f"new_{bname}"
-                  up_url = f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets?name={tmp_name}"
-                  up = api_req("POST", up_url, token, file_path=p)
-                  if up.returncode != 0:
-                      print(f"[ERROR] Upload failed for {bname}: {up.stderr.strip()}")
-                      sys.exit(1)
-                  uploaded_ids.append((json.loads(up.stdout)["id"], bname))
-                  total += os.path.getsize(p)
+              for p in uploaded_parts:
+                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"], "label": p["name"]})
 
-              for a in old_assets:
-                  api_req("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{a['id']}", token)
-              for aid, bname in uploaded_ids:
-                  api_req("PATCH", f"https://api.github.com/repos/{repo}/releases/assets/{aid}", token, data={"name": bname, "label": bname})
+              manifest_path = os.path.join(target_dir, "manifest.json")
+              manifest_data = {"version": 3, "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in uploaded_parts]}
+              with open(manifest_path, "w") as mf:
+                  json.dump(manifest_data, mf)
+              api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=manifest.json", token, file_path=manifest_path)
+              os.remove(manifest_path)
 
-              print(f"[SYNC-BACKUP] Uploaded {len(parts)} snapshot part(s) ({total:,} bytes) to {repo}!")
+              print(f"[SYNC-BACKUP] Uploaded {len(uploaded_parts)} part(s) ({total:,} bytes) across {len(repos_used)} private repo(s)!")
           PYEOF
 
           if [ "$FREE_DISK" = "true" ]; then
@@ -175,7 +398,7 @@ jobs:
 
           if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
             (
-              sudo rm -rf /tmp/restore_parts && mkdir -p /tmp/restore_parts
+              sudo rm -rf /tmp/hist_parts && sudo mv /tmp/restore_parts /tmp/hist_parts 2>/dev/null || sudo rm -rf /tmp/restore_parts && mkdir -p /tmp/restore_parts
               set +e
               python3 /tmp/gh_release_sync.py download /tmp/restore_parts
               echo $? > /tmp/restore_parts/dl_rc
@@ -308,6 +531,26 @@ jobs:
             echo "| **Dokploy Panel** | ${PANEL_URL} | \`127.0.0.1:3000\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+          cat << 'NTEOF' > /tmp/notify.sh
+          #!/usr/bin/env bash
+          MSG="$1"
+          [ -z "$MSG" ] && exit 0
+          if [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+            curl -fsS --max-time 5 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              -d "chat_id=${TG_CHAT_ID}" --data-urlencode "text=${MSG}" >/dev/null 2>&1 || true
+          fi
+          if [ -n "${DISCORD_WEBHOOK:-}" ]; then
+            python3 -c 'import json,sys,urllib.request; req=urllib.request.Request(sys.argv[1], data=json.dumps({"content":sys.argv[2]}).encode(), headers={"Content-Type":"application/json","User-Agent":"Notify/1.0"}); urllib.request.urlopen(req, timeout=5)' "$DISCORD_WEBHOOK" "$MSG" >/dev/null 2>&1 || true
+          fi
+          NTEOF
+          chmod +x /tmp/notify.sh
+
+          if [ "$ENABLE_SYNC" = "true" ] && [ "${RESTORE_VER:-latest}" = "latest" ] && [ -d /tmp/hist_parts ]; then
+            (python3 /tmp/gh_release_sync.py rotate_history /tmp/hist_parts >/dev/null 2>&1 || true) &
+          fi
+
+          /tmp/notify.sh "Online: ${PANEL_URL}" &
+
           start_tunnel() {
             nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
             echo $! > /tmp/cf_router/cloudflared.pid
@@ -328,8 +571,23 @@ jobs:
             exit 0
           fi
 
+          get_data_hash() {
+            sudo find /var/lib/docker/volumes /etc/dokploy -maxdepth 5 \
+              -not -path '*/_live_dumps/*' -not -path '*/_container_diffs/*' \
+              -not -path '*/pg_wal/*' -not -path '*/pg_stat*' -not -path '*/coolify-redis/*' \
+              -not -name '*.log' -printf '%p:%s:%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}'
+          }
+
           do_snapshot() {
             local why="$1"
+            if [ "$why" = "5m-periodic" ] && [ -f /tmp/cf_router/last_data_hash ]; then
+              local cur_dh
+              cur_dh=$(get_data_hash)
+              if [ "$cur_dh" = "$(cat /tmp/cf_router/last_data_hash)" ]; then
+                echo "[5m-periodic] No changes detected — skipping upload (0s)."
+                return 0
+              fi
+            fi
             local t0
             t0=$(date +%s)
             echo "[SYNC-BACKUP:${why}] Creating full-engine snapshot (/var/lib/docker + /etc/dokploy)..."
@@ -365,9 +623,13 @@ jobs:
             sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
               --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
               --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
-              -cpf - /var/lib/docker/volumes /etc/dokploy 2>/dev/null | split -b 1800M - /tmp/bk_parts/dokploy-full.tar.zst.
-
-            python3 /tmp/gh_release_sync.py upload /tmp/bk_parts
+              -cpf - /var/lib/docker/volumes /etc/dokploy 2>/dev/null | python3 /tmp/gh_release_sync.py upload_stream /tmp/bk_parts
+            if [ "${PIPESTATUS[1]:-$?}" != "0" ]; then
+              /tmp/notify.sh "[ERROR] Backup upload failed (${why}) on ${PANEL_URL:-server}" &
+              rm -rf /tmp/bk_parts
+              return 1
+            fi
+            get_data_hash > /tmp/cf_router/last_data_hash 2>/dev/null || true
             rm -rf /tmp/bk_parts
             date +%s > /tmp/cf_router/last_bk_ts
             local t1
@@ -500,6 +762,7 @@ jobs:
                   echo " Dokploy Host : ${orig}"
                   echo "=========================================================="
                   echo "| \`${pub%%.*}\` | ${url} | \`${orig}\` |" >> "$GITHUB_STEP_SUMMARY"
+                  /tmp/notify.sh "App Auto-Linked: ${url}" &
                 fi
               done < /tmp/cf_router/app_map.txt
             else
@@ -617,6 +880,21 @@ jobs:
             sync_app_routes || true
             auto_patch_wordpress || true
 
+            if [ $((ELAPSED % 30)) -eq 0 ]; then
+              for cname in $(sudo docker ps -a --filter "status=exited" --filter "status=dead" --format '{{.Names}}|{{.Status}}' 2>/dev/null | grep -vE 'Exited \(0\)' | cut -d'|' -f1); do
+                [ -z "$cname" ] && continue
+                echo "[SELF-HEAL] Restarting crashed container: $cname"
+                sudo docker restart "$cname" >/dev/null 2>&1 || true
+                /tmp/notify.sh "[SELF-HEAL] Restarted crashed container: ${cname}" &
+              done
+              for cname in $(sudo docker ps --filter "health=unhealthy" --format '{{.Names}}' 2>/dev/null); do
+                [ -z "$cname" ] && continue
+                echo "[SELF-HEAL] Restarting unhealthy container: $cname"
+                sudo docker restart "$cname" >/dev/null 2>&1 || true
+                /tmp/notify.sh "[SELF-HEAL] Restarted unhealthy container: ${cname}" &
+              done
+            fi
+
             if [ "$ENABLE_SYNC" = "true" ]; then
               cur_struct=$(get_struct_hash)
               if [ -f /tmp/cf_router/last_struct_hash ] && [ "$cur_struct" != "$(cat /tmp/cf_router/last_struct_hash)" ]; then
@@ -643,16 +921,46 @@ jobs:
           done
           echo "Requested duration (${DURATION}m) reached. Shutting down."
 
-      - name: Final Clean Shutdown Snapshot (to Private Repo)
-        if: ${{ always() && inputs.enable_backup_sync }}
+      - name: Final Clean Shutdown Snapshot & 24/7 Auto-Renew
+        if: ${{ always() }}
         env:
           ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          AUTO_RENEW: ${{ inputs.auto_renew }}
+          JOB_STATUS: ${{ job.status }}
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
+          ACTIONS_TOKEN: ${{ github.token }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          IN_VER: ${{ inputs.dokploy_version }}
+          IN_DUR: ${{ inputs.duration_minutes }}
+          IN_DISK: ${{ inputs.free_disk_space }}
+          IN_DOM: ${{ inputs.domain }}
+          IN_SUB: ${{ inputs.panel_subdomain }}
         run: |
-          if [ -z "$GH_TOKEN" ] || [ -z "$GH_REPO" ]; then
-            exit 0
-          fi
-          if [ -x /tmp/run_backup.sh ]; then
+          if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
             /tmp/run_backup.sh "shutdown" || true
+          fi
+          if [ "$AUTO_RENEW" = "true" ] && [ "$JOB_STATUS" != "cancelled" ]; then
+            WF_FILE=$(echo "$GITHUB_WORKFLOW_REF" | sed -E 's|.*/([^/@]+)@.*|\1|')
+            echo "[24/7-RENEW] Dispatching next session for $WF_FILE on $GITHUB_REF_NAME..."
+            PAYLOAD=$(python3 -c 'import json,os; print(json.dumps({"ref": os.environ["GITHUB_REF_NAME"], "inputs": {"dokploy_version": os.environ["IN_VER"], "duration_minutes": os.environ["IN_DUR"], "free_disk_space": os.environ["IN_DISK"], "domain": os.environ["IN_DOM"], "panel_subdomain": os.environ["IN_SUB"], "enable_backup_sync": os.environ["ENABLE_SYNC"], "restore_snapshot": "latest", "auto_renew": "true"}}))')
+            OK=0
+            for TK in "$GH_TOKEN" "$ACTIONS_TOKEN"; do
+              [ -z "$TK" ] && continue
+              if curl -fsS -X POST -H "Authorization: Bearer $TK" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/$WF_FILE/dispatches" \
+                -d "$PAYLOAD" >/dev/null 2>&1; then
+                OK=1
+                break
+              fi
+            done
+            if [ "$OK" = "1" ]; then
+              echo "[24/7-RENEW] Next session triggered successfully!"
+              [ -x /tmp/notify.sh ] && /tmp/notify.sh "Session Renewed (24/7): https://${IN_SUB}.${IN_DOM}" || true
+            else
+              echo "[WARN] Auto-renew failed (check token 'workflow' permission or repo Actions permissions)."
+              [ -x /tmp/notify.sh ] && /tmp/notify.sh "[WARN] Auto-renew dispatch failed for ${IN_SUB}.${IN_DOM}" || true
+            fi
           fi
