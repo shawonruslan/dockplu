@@ -516,6 +516,13 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
           RESTORE_VER: ${{ inputs.restore_snapshot }}
+          AUTO_RENEW: ${{ inputs.auto_renew }}
+          ACTIONS_TOKEN: ${{ github.token }}
+          IN_VER: ${{ inputs.dokploy_version }}
+          IN_DUR: ${{ inputs.duration_minutes }}
+          IN_DISK: ${{ inputs.free_disk_space }}
+          IN_DOM: ${{ inputs.domain }}
+          IN_SUB: ${{ inputs.panel_subdomain }}
         run: |
           PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
           echo "=========================================================="
@@ -554,6 +561,21 @@ jobs:
           start_tunnel() {
             nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
             echo $! > /tmp/cf_router/cloudflared.pid
+          }
+
+          dispatch_next_session() {
+            local wf_file payload tk
+            wf_file=$(echo "$GITHUB_WORKFLOW_REF" | sed -E 's|.*/([^/@]+)@.*|\1|')
+            payload=$(python3 -c 'import json,os; print(json.dumps({"ref": os.environ["GITHUB_REF_NAME"], "inputs": {"dokploy_version": os.environ["IN_VER"], "duration_minutes": os.environ["IN_DUR"], "free_disk_space": os.environ["IN_DISK"], "domain": os.environ["IN_DOM"], "panel_subdomain": os.environ["IN_SUB"], "enable_backup_sync": os.environ["ENABLE_SYNC"], "restore_snapshot": "latest", "auto_renew": "true"}}))')
+            for tk in "$GH_TOKEN" "$ACTIONS_TOKEN"; do
+              [ -z "$tk" ] && continue
+              if curl -fsS --max-time 10 -X POST -H "Authorization: Bearer $tk" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/$wf_file/dispatches" \
+                -d "$payload" >/dev/null 2>&1; then
+                return 0
+              fi
+            done
+            return 1
           }
 
           cat << 'BKEOF' > /tmp/run_backup.sh
@@ -895,7 +917,22 @@ jobs:
               done
             fi
 
-            if [ "$ENABLE_SYNC" = "true" ]; then
+            if [ "$AUTO_RENEW" = "true" ] && [ "$TOTAL_SECONDS" -ge 300 ] && [ "$ELAPSED" -ge $((TOTAL_SECONDS - 180)) ] && [ ! -f /tmp/cf_router/renew_dispatched ]; then
+              touch /tmp/cf_router/renew_dispatched
+              echo "[24/7-RENEW] Starting rolling overlap handoff (3m before shutdown)..."
+              if [ "$ENABLE_SYNC" = "true" ] && [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ]; then
+                /tmp/run_backup.sh "pre-renew" || true
+              fi
+              if dispatch_next_session; then
+                touch /tmp/cf_router/renew_ok
+                echo "[24/7-RENEW] Next session triggered! Keeping this tunnel live for ~150s while new runner boots (zero drop)..."
+                /tmp/notify.sh "Rolling Handoff Started (24/7): ${PANEL_URL}" &
+              else
+                echo "[WARN] Rolling auto-renew dispatch failed; will retry on shutdown."
+              fi
+            fi
+
+            if [ "$ENABLE_SYNC" = "true" ] && [ ! -f /tmp/cf_router/renew_ok ]; then
               cur_struct=$(get_struct_hash)
               if [ -f /tmp/cf_router/last_struct_hash ] && [ "$cur_struct" != "$(cat /tmp/cf_router/last_struct_hash)" ]; then
                 echo "$cur_struct" > /tmp/cf_router/last_struct_hash
@@ -919,6 +956,11 @@ jobs:
               fi
             fi
           done
+          if [ -f /tmp/cf_router/renew_ok ]; then
+            echo "[24/7-RENEW] Handing off Cloudflare Tunnel to new session..."
+            CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
+            [ -n "$CF_PID" ] && kill "$CF_PID" 2>/dev/null || true
+          fi
           echo "Requested duration (${DURATION}m) reached. Shutting down."
 
       - name: Final Clean Shutdown Snapshot & 24/7 Auto-Renew
@@ -939,6 +981,10 @@ jobs:
           IN_DOM: ${{ inputs.domain }}
           IN_SUB: ${{ inputs.panel_subdomain }}
         run: |
+          if [ -f /tmp/cf_router/renew_ok ] && [ "$JOB_STATUS" != "cancelled" ]; then
+            echo "[24/7-RENEW] Rolling overlap already synced & handed off — exiting cleanly."
+            exit 0
+          fi
           if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
             /tmp/run_backup.sh "shutdown" || true
           fi
