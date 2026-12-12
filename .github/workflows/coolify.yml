@@ -61,10 +61,6 @@ jobs:
           FREE_DISK: ${{ inputs.free_disk_space }}
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
-          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          RESTORE_VER: ${{ inputs.restore_snapshot }}
           RESTORE_VER: ${{ inputs.restore_snapshot }}
         run: |
           t0=$(date +%s)
@@ -629,6 +625,10 @@ jobs:
           ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RESTORE_VER: ${{ inputs.restore_snapshot }}
         run: |
           PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
           echo "=========================================================="
