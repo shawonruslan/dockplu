@@ -1,0 +1,1189 @@
+name: Self-Hosted Coolify (Fast Whole-State Snapshot + Cloudflare Auto-Router + Realtime Sync)
+
+on:
+  workflow_dispatch:
+    inputs:
+      coolify_version:
+        description: "Coolify version ('latest' or specific tag e.g. '4.0.0-beta.420')"
+        required: true
+        default: 'latest'
+        type: string
+      duration_minutes:
+        description: 'Session duration in minutes (max 350 due to GitHub 6h job limit)'
+        required: true
+        default: '330'
+        type: string
+      free_disk_space:
+        description: 'Remove unused runner SDKs in background to free ~25GB'
+        required: true
+        default: true
+        type: boolean
+      domain:
+        description: 'Your Cloudflare root domain (e.g. metahawladar.dpdns.org)'
+        required: true
+        default: 'metahawladar.dpdns.org'
+        type: string
+      panel_subdomain:
+        description: 'Subdomain routed to Coolify dashboard (port 8000)'
+        required: true
+        default: 'coolify'
+        type: string
+      enable_backup_sync:
+        description: 'Whole /data/coolify + /var/lib/docker/volumes snapshot & realtime sync'
+        required: true
+        default: true
+        type: boolean
+      restore_snapshot:
+        description: 'Snapshot to restore: latest, prev-1, or prev-2 (rollback)'
+        required: true
+        default: 'latest'
+        type: choice
+        options:
+          - latest
+          - prev-1
+          - prev-2
+      auto_renew:
+        description: '24/7 Auto-Renewal: automatically trigger next session before shutdown'
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  coolify:
+    name: Run Coolify + Cloudflare + Whole-State Sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Install Helpers & Pre-Fetch Snapshot (Parallel)
+        env:
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          FREE_DISK: ${{ inputs.free_disk_space }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+          RESTORE_VER: ${{ inputs.restore_snapshot }}
+        run: |
+          t0=$(date +%s)
+
+          for port in 80 443 8000 6001 6002; do
+            if sudo ss -tulpn | grep -q ":${port} "; then
+              echo "Port ${port} is currently in use:"
+              sudo ss -tulpn | grep ":${port} "
+              exit 1
+            fi
+          done
+
+          cat << 'PYEOF' > /tmp/gh_release_sync.py
+          import concurrent.futures, glob, json, os, shutil, subprocess, sys
+
+          MAX_PARTS_PER_REPO = 4  # 4 x 1.8 GB = ~7.2 GB per private repo
+          TAG_MAP = {"latest": "coolify-state-v2", "prev-1": "coolify-state-prev-1", "prev-2": "coolify-state-prev-2"}
+          TAG = TAG_MAP.get(os.environ.get("RESTORE_VER", "latest"), "coolify-state-v2")
+          PREFIX = "coolify-state.tar.zst."
+          REL_TITLE = "Coolify Whole-State Snapshot"
+          REL_BODY = "Complete /data/coolify + /var/lib/docker/volumes + SSH snapshot"
+
+          def resolve_via_public_dns(host):
+              for dns in ("1.1.1.1", "8.8.8.8"):
+                  p = subprocess.run(["dig", f"@{dns}", "+short", "A", host], capture_output=True, text=True)
+                  for line in p.stdout.splitlines():
+                      line = line.strip()
+                      if line and line[0].isdigit():
+                          return line
+              return None
+
+          _DNS_OPTS = None
+          def curl_opts():
+              global _DNS_OPTS
+              if _DNS_OPTS is None:
+                  opts = []
+                  for h in ("api.github.com", "uploads.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+                      ip = resolve_via_public_dns(h)
+                      if ip:
+                          opts.extend(["--resolve", f"{h}:443:{ip}"])
+                  _DNS_OPTS = opts
+              return _DNS_OPTS
+
+          def api_req(method, url, token, data=None, file_path=None, accept="application/vnd.github+json"):
+              cmd = ["curl", "-fsSL", "--http2", "-X", method, "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
+              cmd.extend(curl_opts())
+              if data is not None:
+                  cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(data)])
+              if file_path is not None:
+                  cmd.extend(["-H", "Content-Type: application/octet-stream", "-T", file_path])
+              cmd.append(url)
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+          def shard_repo(base_repo, shard_idx):
+              return base_repo if shard_idx == 0 else f"{base_repo}-{shard_idx + 1}"
+
+          def ensure_repo(target_repo, base_repo, token):
+              r = api_req("GET", f"https://api.github.com/repos/{target_repo}", token)
+              if r.returncode == 0:
+                  return target_repo
+              if target_repo == base_repo:
+                  return base_repo
+              owner, rname = target_repo.split("/", 1)
+              u = api_req("GET", "https://api.github.com/user", token)
+              is_user = False
+              if u.returncode == 0:
+                  is_user = json.loads(u.stdout).get("login", "").lower() == owner.lower()
+              endpoint = "https://api.github.com/user/repos" if is_user else f"https://api.github.com/orgs/{owner}/repos"
+              cr = api_req("POST", endpoint, token, data={"name": rname, "private": True, "auto_init": True, "description": "Auto-created backup shard"})
+              if cr.returncode == 0:
+                  print(f"[AUTO-REPO] Created private backup repo: {target_repo}")
+                  return target_repo
+              print(f"[WARN] Could not auto-create {target_repo} (token needs repo-create permission); using {base_repo}.")
+              return base_repo
+
+          def get_or_create_release(target_repo, token, tag_name=None):
+              t = tag_name or TAG
+              r = api_req("GET", f"https://api.github.com/repos/{target_repo}/releases/tags/{t}", token)
+              if r.returncode == 0:
+                  return json.loads(r.stdout)
+              cr = api_req("POST", f"https://api.github.com/repos/{target_repo}/releases", token, data={"tag_name": t, "name": f"{REL_TITLE} ({t})", "body": REL_BODY})
+              if cr.returncode != 0:
+                  print(f"[ERROR] Failed to create release in {target_repo}: {cr.stderr.strip()}")
+                  sys.exit(1)
+              return json.loads(cr.stdout)
+
+          def download_asset(asset_url, out_p, token):
+              cmd = ["curl", "-fsSL", "--http2", "-L", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream", "-o", out_p]
+              cmd.extend(curl_opts())
+              cmd.append(asset_url)
+              dl = subprocess.run(cmd, capture_output=True, text=True)
+              if dl.returncode != 0:
+                  raise RuntimeError(f"Failed downloading {os.path.basename(out_p)}: {dl.stderr}")
+              return os.path.getsize(out_p)
+
+          def upload_files_to_tag(base_repo, token, tag_name, files):
+              rel_cache = {}
+              base_rel = get_or_create_release(base_repo, token, tag_name)
+              rel_cache[base_repo] = base_rel
+              uploaded_parts = []
+              total = 0
+              for idx, fpath in enumerate(sorted(files)):
+                  bname = os.path.basename(fpath)
+                  desired_repo = shard_repo(base_repo, idx // MAX_PARTS_PER_REPO)
+                  actual_repo = ensure_repo(desired_repo, base_repo, token)
+                  if actual_repo not in rel_cache:
+                      rel_cache[actual_repo] = get_or_create_release(actual_repo, token, tag_name)
+                  rel = rel_cache[actual_repo]
+                  for a in rel.get("assets", []):
+                      if a["name"] == f"new_{bname}":
+                          api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
+                  up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel['id']}/assets?name=new_{bname}"
+                  up = api_req("POST", up_url, token, file_path=fpath)
+                  if up.returncode != 0:
+                      return False
+                  aid = json.loads(up.stdout)["id"]
+                  sz = os.path.getsize(fpath)
+                  uploaded_parts.append({"name": bname, "repo": actual_repo, "size": sz, "asset_id": aid})
+                  total += sz
+              for trepo, rel in rel_cache.items():
+                  for a in rel.get("assets", []):
+                      if a["name"].startswith(PREFIX) or a["name"] == "manifest.json":
+                          api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
+              for p in uploaded_parts:
+                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"], "label": p["name"]})
+              mpath = f"/tmp/_m_{tag_name}.json"
+              with open(mpath, "w") as mf:
+                  json.dump({"version": 3, "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in uploaded_parts]}, mf)
+              api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=manifest.json", token, file_path=mpath)
+              os.remove(mpath)
+              return True
+
+          mode = sys.argv[1]
+          base_repo = os.environ["GH_REPO"]
+          token = os.environ["GH_TOKEN"]
+          target_dir = sys.argv[2]
+
+          if mode == "download":
+              dl_tag = TAG_MAP.get(os.environ.get("RESTORE_VER", "latest"), "coolify-state-v2")
+              r = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{dl_tag}", token)
+              if r.returncode != 0:
+                  print(f"No release '{dl_tag}' found yet in {base_repo} (fresh run).")
+                  sys.exit(2)
+              rel = json.loads(r.stdout)
+              manifest_asset = next((a for a in rel.get("assets", []) if a["name"] == "manifest.json"), None)
+              tasks = []
+              os.makedirs(target_dir, exist_ok=True)
+              if manifest_asset:
+                  mpath = os.path.join(target_dir, "_manifest.json")
+                  download_asset(manifest_asset["url"], mpath, token)
+                  with open(mpath, "r") as mf:
+                      manifest = json.load(mf)
+                  os.remove(mpath)
+                  rel_cache = {base_repo: rel}
+                  for part in manifest.get("parts", []):
+                      prepo = part["repo"]
+                      if prepo not in rel_cache:
+                          rr = api_req("GET", f"https://api.github.com/repos/{prepo}/releases/tags/{dl_tag}", token)
+                          if rr.returncode != 0:
+                              print(f"[ERROR] Missing shard release in {prepo}")
+                              sys.exit(1)
+                          rel_cache[prepo] = json.loads(rr.stdout)
+                      asset = next((a for a in rel_cache[prepo].get("assets", []) if a["name"] == part["name"]), None)
+                      if not asset:
+                          print(f"[ERROR] Missing part {part['name']} in {prepo}")
+                          sys.exit(1)
+                      tasks.append((asset["url"], os.path.join(target_dir, part["name"])))
+              else:
+                  assets = sorted([a for a in rel.get("assets", []) if a["name"].startswith(PREFIX)], key=lambda x: x["name"])
+                  tasks = [(a["url"], os.path.join(target_dir, a["name"])) for a in assets]
+
+              if not tasks:
+                  print("No snapshot parts found in release (fresh run).")
+                  sys.exit(2)
+
+              total = 0
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                  futs = [ex.submit(download_asset, u, p, token) for u, p in tasks]
+                  for fut in concurrent.futures.as_completed(futs):
+                      total += fut.result()
+              print(f"Downloaded {len(tasks)} snapshot part(s) from '{dl_tag}' ({total:,} bytes total)")
+              sys.exit(0)
+
+          elif mode == "rotate_history":
+              if not os.path.isdir(target_dir):
+                  sys.exit(0)
+              parts = sorted(glob.glob(os.path.join(target_dir, f"{PREFIX}*")))
+              if not parts:
+                  shutil.rmtree(target_dir, ignore_errors=True)
+                  sys.exit(0)
+              p1_dir = "/tmp/_prev1_dl"
+              r1 = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{TAG_MAP['prev-1']}", token)
+              if r1.returncode == 0:
+                  rel1 = json.loads(r1.stdout)
+                  os.makedirs(p1_dir, exist_ok=True)
+                  ma1 = next((a for a in rel1.get("assets", []) if a["name"] == "manifest.json"), None)
+                  p1_tasks = []
+                  if ma1:
+                      mp1 = os.path.join(p1_dir, "_m.json")
+                      download_asset(ma1["url"], mp1, token)
+                      with open(mp1, "r") as f:
+                          m1 = json.load(f)
+                      os.remove(mp1)
+                      rc1 = {base_repo: rel1}
+                      for pt in m1.get("parts", []):
+                          if pt["repo"] not in rc1:
+                              rr = api_req("GET", f"https://api.github.com/repos/{pt['repo']}/releases/tags/{TAG_MAP['prev-1']}", token)
+                              if rr.returncode == 0:
+                                  rc1[pt["repo"]] = json.loads(rr.stdout)
+                          if pt["repo"] in rc1:
+                              ast = next((a for a in rc1[pt["repo"]].get("assets", []) if a["name"] == pt["name"]), None)
+                              if ast:
+                                  p1_tasks.append((ast["url"], os.path.join(p1_dir, pt["name"])))
+                  if p1_tasks:
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                          for fut in [ex.submit(download_asset, u, p, token) for u, p in p1_tasks]:
+                              fut.result()
+                      upload_files_to_tag(base_repo, token, TAG_MAP["prev-2"], glob.glob(os.path.join(p1_dir, f"{PREFIX}*")))
+                  shutil.rmtree(p1_dir, ignore_errors=True)
+              upload_files_to_tag(base_repo, token, TAG_MAP["prev-1"], parts)
+              shutil.rmtree(target_dir, ignore_errors=True)
+              print("[ROLLBACK] Archived prev-1 & prev-2 rollback snapshots in background.")
+
+          elif mode == "upload_stream":
+              os.makedirs(target_dir, exist_ok=True)
+              chunk_limit = 1800 * 1024 * 1024
+              rel_cache = {}
+              old_manifest_repos = set()
+              base_rel = get_or_create_release(base_repo, token, TAG_MAP["latest"])
+              rel_cache[base_repo] = base_rel
+              m_asset = next((a for a in base_rel.get("assets", []) if a["name"] == "manifest.json"), None)
+              if m_asset:
+                  try:
+                      mpath = os.path.join(target_dir, "_old_manifest.json")
+                      download_asset(m_asset["url"], mpath, token)
+                      with open(mpath, "r") as mf:
+                          for p in json.load(mf).get("parts", []):
+                              old_manifest_repos.add(p["repo"])
+                      os.remove(mpath)
+                  except Exception:
+                      pass
+
+              uploaded_parts = []
+              total = 0
+              idx = 0
+              buf_size = 8 * 1024 * 1024
+              while True:
+                  suffix = chr(97 + (idx // 26) % 26) + chr(97 + idx % 26)
+                  if idx >= 676:
+                      suffix = chr(97 + (idx // 676)) + suffix
+                  bname = f"{PREFIX}{suffix}"
+                  chunk_path = os.path.join(target_dir, bname)
+                  written = 0
+                  with open(chunk_path, "wb") as out_f:
+                      while written < chunk_limit:
+                          to_read = min(buf_size, chunk_limit - written)
+                          data = sys.stdin.buffer.read(to_read)
+                          if not data:
+                              break
+                          out_f.write(data)
+                          written += len(data)
+                  if written == 0:
+                      os.remove(chunk_path)
+                      break
+
+                  desired_repo = shard_repo(base_repo, idx // MAX_PARTS_PER_REPO)
+                  actual_repo = ensure_repo(desired_repo, base_repo, token)
+                  if actual_repo not in rel_cache:
+                      rel_cache[actual_repo] = get_or_create_release(actual_repo, token, TAG_MAP["latest"])
+                  rel = rel_cache[actual_repo]
+
+                  for a in rel.get("assets", []):
+                      if a["name"] == f"new_{bname}":
+                          api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
+
+                  up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel['id']}/assets?name=new_{bname}"
+                  up = api_req("POST", up_url, token, file_path=chunk_path)
+                  os.remove(chunk_path)
+                  if up.returncode != 0:
+                      print(f"[ERROR] Upload failed for {bname} to {actual_repo}: {up.stderr.strip()}")
+                      sys.exit(1)
+                  aid = json.loads(up.stdout)["id"]
+                  uploaded_parts.append({"name": bname, "repo": actual_repo, "size": written, "asset_id": aid})
+                  total += written
+                  idx += 1
+
+              if not uploaded_parts:
+                  print("[ERROR] No snapshot data received!")
+                  sys.exit(1)
+
+              repos_used = set(p["repo"] for p in uploaded_parts)
+              for trepo in repos_used | old_manifest_repos:
+                  if trepo not in rel_cache:
+                      rr = api_req("GET", f"https://api.github.com/repos/{trepo}/releases/tags/{TAG_MAP['latest']}", token)
+                      if rr.returncode != 0:
+                          continue
+                      rel_cache[trepo] = json.loads(rr.stdout)
+                  rel = rel_cache[trepo]
+                  for a in rel.get("assets", []):
+                      if a["name"].startswith(PREFIX) or a["name"] == "manifest.json":
+                          api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
+
+              for p in uploaded_parts:
+                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"], "label": p["name"]})
+
+              manifest_path = os.path.join(target_dir, "manifest.json")
+              manifest_data = {"version": 3, "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in uploaded_parts]}
+              with open(manifest_path, "w") as mf:
+                  json.dump(manifest_data, mf)
+              api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=manifest.json", token, file_path=manifest_path)
+              os.remove(manifest_path)
+
+              print(f"[SYNC-BACKUP] Uploaded {len(uploaded_parts)} part(s) ({total:,} bytes) across {len(repos_used)} private repo(s)!")
+          PYEOF
+
+          if [ "$FREE_DISK" = "true" ]; then
+            nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules /usr/share/swift && apt-get clean' >/dev/null 2>&1 &
+          fi
+          WAIT_PIDS=()
+          (command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)) &
+          WAIT_PIDS+=($!)
+          (curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb && sudo dpkg -i /tmp/cloudflared.deb >/dev/null 2>&1 && rm -f /tmp/cloudflared.deb) &
+          WAIT_PIDS+=($!)
+          (sudo docker pull -q nginx:alpine >/dev/null 2>&1 || true) &
+          WAIT_PIDS+=($!)
+
+          if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
+            (
+              sudo rm -rf /tmp/hist_parts && sudo mv /tmp/restore_parts /tmp/hist_parts 2>/dev/null || sudo rm -rf /tmp/restore_parts && mkdir -p /tmp/restore_parts
+              set +e
+              python3 /tmp/gh_release_sync.py download /tmp/restore_parts
+              echo $? > /tmp/restore_parts/dl_rc
+            ) &
+            WAIT_PIDS+=($!)
+          fi
+          wait "${WAIT_PIDS[@]}"
+          echo "Parallel pre-setup completed in $(($(date +%s) - t0))s."
+
+      - name: Install Coolify & Restore Whole State (<3m Ready)
+        env:
+          COOLIFY_VER: ${{ inputs.coolify_version }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          ROOT_DOMAIN: ${{ inputs.domain }}
+          PANEL_SUB: ${{ inputs.panel_subdomain }}
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+        run: |
+          t0=$(date +%s)
+          if [ -z "$CF_TUNNEL_TOKEN" ]; then
+            echo "ERROR: CF_TUNNEL_TOKEN secret is missing!"
+            exit 1
+          fi
+
+          mkdir -p /tmp/cf_router
+          cat << EOF > /tmp/cf_router/nginx.conf
+          events { worker_connections 1024; }
+          http {
+            server_names_hash_bucket_size 256;
+            map \$http_upgrade \$connection_upgrade {
+              default upgrade;
+              '' close;
+            }
+            server {
+              listen 127.0.0.1:8800;
+              server_name ${PANEL_SUB}.${ROOT_DOMAIN};
+              client_max_body_size 512M;
+              location /app/ {
+                proxy_pass http://127.0.0.1:6001;
+                proxy_http_version 1.1;
+                proxy_set_header Host \$http_host;
+                proxy_set_header Upgrade \$http_upgrade;
+                proxy_set_header Connection \$connection_upgrade;
+              }
+              location /terminal/ws {
+                proxy_pass http://127.0.0.1:6002;
+                proxy_http_version 1.1;
+                proxy_set_header Host \$http_host;
+                proxy_set_header Upgrade \$http_upgrade;
+                proxy_set_header Connection \$connection_upgrade;
+              }
+              location / {
+                proxy_pass http://127.0.0.1:8000;
+                proxy_http_version 1.1;
+                proxy_set_header Host \$http_host;
+                proxy_set_header X-Real-IP \$remote_addr;
+                proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade \$http_upgrade;
+                proxy_set_header Connection \$connection_upgrade;
+              }
+            }
+            server {
+              listen 127.0.0.1:8800 default_server;
+              client_max_body_size 512M;
+              location / {
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host \$http_host;
+                proxy_set_header X-Real-IP \$remote_addr;
+                proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade \$http_upgrade;
+                proxy_set_header Connection \$connection_upgrade;
+              }
+            }
+          }
+          EOF
+
+          if [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null)" = "0" ]; then
+            echo "=== WHOLE-STATE SNAPSHOT FOUND! Fast-Restoring /data/coolify + /var/lib/docker/volumes ==="
+            sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
+
+            sudo rm -rf /var/lib/docker/volumes /data/coolify
+            cat /tmp/restore_parts/coolify-state.tar.zst.* | sudo tar -I "zstd -d" -xpf - -C /
+            sudo rm -rf /tmp/restore_parts
+            sudo chmod 700 /root/.ssh 2>/dev/null || true
+            sudo chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
+            sudo chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null || true
+            sudo chmod 644 /etc/ssh/ssh_host_*_key.pub 2>/dev/null || true
+            sudo systemctl restart ssh >/dev/null 2>&1 || sudo systemctl enable --now ssh >/dev/null 2>&1 || true
+
+            sudo systemctl start containerd docker
+
+            sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+            sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+              -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+              nginx:alpine >/dev/null &
+
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+
+            sudo docker network create --attachable coolify >/dev/null 2>&1 || true
+
+            # Pull Coolify, proxy & all app stack images in parallel (skips slow install.sh!)
+            PULL_PIDS=()
+            (sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env pull -q' >/dev/null 2>&1 || true) &
+            PULL_PIDS+=($!)
+            if sudo test -f /data/coolify/proxy/docker-compose.yml; then
+              (sudo bash -c 'cd /data/coolify/proxy && docker compose pull -q' >/dev/null 2>&1 || true) &
+              PULL_PIDS+=($!)
+            fi
+            for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
+              sudo test -d "$base_dir" || continue
+              for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+                cdir=$(dirname "$cfile")
+                (sudo bash -c 'cd "$1" && docker compose pull -q' _ "$cdir" >/dev/null 2>&1 || true) &
+                PULL_PIDS+=($!)
+              done
+            done
+            wait "${PULL_PIDS[@]}"
+
+            # If coolify-db live dump exists, boot coolify-db alone first to avoid psql DROP TABLE lock with coolify app
+            if sudo test -s /data/coolify/_live_dumps/coolify-db.sql; then
+              echo "[RESTORE] Importing coolify-db dump before starting Coolify..."
+              sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d postgres' >/dev/null 2>&1 || true
+              CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
+              CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              for _ in $(seq 1 20); do
+                sudo docker exec coolify-db pg_isready -U "${CDB_USER:-coolify}" >/dev/null 2>&1 && break
+                sleep 0.5
+              done
+              timeout 30 sudo docker exec -e PGPASSWORD="$CDB_PASS" -e PGOPTIONS="-c lock_timeout=5000" -i coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" < /data/coolify/_live_dumps/coolify-db.sql >/dev/null 2>&1 || true
+              sudo rm -f /data/coolify/_live_dumps/coolify-db.sql
+            fi
+
+            # Start Coolify, proxy & all stacks in parallel
+            START_PIDS=()
+            (sudo bash -c 'cd /data/coolify/source && docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d' >/dev/null 2>&1 || true) &
+            START_PIDS+=($!)
+            if sudo test -f /data/coolify/proxy/docker-compose.yml; then
+              (sudo bash -c 'cd /data/coolify/proxy && docker compose up -d' >/dev/null 2>&1 || true) &
+              START_PIDS+=($!)
+            fi
+            for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
+              sudo test -d "$base_dir" || continue
+              for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+                cdir=$(dirname "$cfile")
+                stack_name=$(basename "$cdir")
+                (
+                  sudo docker network create --attachable "$stack_name" >/dev/null 2>&1 || true
+                  if sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$stack_name" >/dev/null 2>&1; then
+                    sudo docker network connect "$stack_name" coolify-proxy >/dev/null 2>&1 || true
+                    echo "[RESTORE] Stack '$stack_name' started"
+                  else
+                    echo "[WARN] Failed to start stack '$stack_name'"
+                  fi
+                ) &
+                START_PIDS+=($!)
+              done
+            done
+            wait "${START_PIDS[@]}"
+
+            # Restore any container writable-layer diffs
+            if sudo test -d /data/coolify/_container_diffs; then
+              echo "[RESTORE] Applying container diffs..."
+              for dtar in $(sudo find /data/coolify/_container_diffs -maxdepth 1 -name '*.tar' -size +0c 2>/dev/null); do
+                cname=$(basename "$dtar" .tar)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && continue
+                timeout 20 sudo docker cp "$dtar" "${cid}:/tmp/_restore_diff.tar" 2>/dev/null && \
+                timeout 20 sudo docker exec "$cid" sh -c 'tar -xpf /tmp/_restore_diff.tar -C / 2>/dev/null || true; rm -f /tmp/_restore_diff.tar' || true
+              done
+              sudo rm -rf /data/coolify/_container_diffs
+            fi
+
+            # Apply remaining app live SQL dumps (with strict timeouts to prevent locks)
+            if sudo test -d /data/coolify/_live_dumps && [ -n "$(sudo ls -A /data/coolify/_live_dumps 2>/dev/null)" ]; then
+              echo "[RESTORE] Importing app DB live dumps..."
+              for dump in $(sudo find /data/coolify/_live_dumps -maxdepth 1 -name '*.sql' -size +0c 2>/dev/null); do
+                cname=$(basename "$dump" .sql)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && continue
+                if sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
+                  root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$root_pw" ]; then
+                    for _ in $(seq 1 20); do
+                      timeout 5 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-admin ping -uroot --silent 2>/dev/null || MYSQL_PWD='$root_pw' mysqladmin ping -uroot --silent 2>/dev/null" && break
+                      sleep 0.5
+                    done
+                    timeout 30 sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
+                  fi
+                elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
+                  pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  for _ in $(seq 1 20); do
+                    timeout 5 sudo docker exec "$cid" pg_isready -U "${pg_user:-postgres}" >/dev/null 2>&1 && break
+                    sleep 0.5
+                  done
+                  timeout 30 sudo docker exec -e PGOPTIONS="-c lock_timeout=5000" -i "$cid" psql -U "${pg_user:-postgres}" -d postgres < "$dump" >/dev/null 2>&1 || true
+                fi
+              done
+              sudo rm -rf /data/coolify/_live_dumps
+            fi
+            echo "=== WHOLE-STATE RESTORE COMPLETE in $(($(date +%s) - t0))s! ==="
+          else
+            echo "No snapshot found — installing fresh Coolify (version: $COOLIFY_VER)..."
+            sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+            sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+              -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+              nginx:alpine >/dev/null
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+            if [ "$COOLIFY_VER" = "latest" ]; then
+              curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash
+            else
+              curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash -s "$COOLIFY_VER"
+            fi
+          fi
+
+          echo "[WAIT] Checking Coolify panel on port 8000..."
+          for i in $(seq 1 30); do
+            curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:8000 && break
+            sleep 1
+          done
+          sudo docker ps --format "table {{.Names}}\t{{.Status}}"
+
+      - name: Run Auto-Router, WordPress Patcher & Realtime Whole-State Sync
+        env:
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          ROOT_DOMAIN: ${{ inputs.domain }}
+          PANEL_SUB: ${{ inputs.panel_subdomain }}
+          DURATION_INPUT: ${{ inputs.duration_minutes }}
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RESTORE_VER: ${{ inputs.restore_snapshot }}
+          AUTO_RENEW: ${{ inputs.auto_renew }}
+          ACTIONS_TOKEN: ${{ github.token }}
+          IN_VER: ${{ inputs.coolify_version }}
+          IN_DUR: ${{ inputs.duration_minutes }}
+          IN_DISK: ${{ inputs.free_disk_space }}
+          IN_DOM: ${{ inputs.domain }}
+          IN_SUB: ${{ inputs.panel_subdomain }}
+        run: |
+          PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
+          echo "=========================================================="
+          echo " COOLIFY PANEL : ${PANEL_URL}"
+          echo " AUTO-ROUTER   : https://<app>.${ROOT_DOMAIN}"
+          echo "=========================================================="
+
+          {
+            echo "## Permanent Coolify & App URLs"
+            echo ""
+            echo "| Service / App | Permanent URL | Coolify Internal Host |"
+            echo "| :--- | :--- | :--- |"
+            echo "| **Coolify Panel** | ${PANEL_URL} | \`127.0.0.1:8000\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          cat << 'NTEOF' > /tmp/notify.sh
+          #!/usr/bin/env bash
+          MSG="$1"
+          [ -z "$MSG" ] && exit 0
+          if [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+            curl -fsS --max-time 5 -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              -d "chat_id=${TG_CHAT_ID}" --data-urlencode "text=${MSG}" >/dev/null 2>&1 || true
+          fi
+          if [ -n "${DISCORD_WEBHOOK:-}" ]; then
+            python3 -c 'import json,sys,urllib.request; req=urllib.request.Request(sys.argv[1], data=json.dumps({"content":sys.argv[2]}).encode(), headers={"Content-Type":"application/json","User-Agent":"Notify/1.0"}); urllib.request.urlopen(req, timeout=5)' "$DISCORD_WEBHOOK" "$MSG" >/dev/null 2>&1 || true
+          fi
+          NTEOF
+          chmod +x /tmp/notify.sh
+
+          if [ "$ENABLE_SYNC" = "true" ] && [ "${RESTORE_VER:-latest}" = "latest" ] && [ -d /tmp/hist_parts ]; then
+            (python3 /tmp/gh_release_sync.py rotate_history /tmp/hist_parts >/dev/null 2>&1 || true) &
+          fi
+
+          /tmp/notify.sh "Online: ${PANEL_URL}" &
+
+          start_tunnel() {
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+          }
+
+          dispatch_next_session() {
+            local wf_file payload tk
+            wf_file=$(echo "$GITHUB_WORKFLOW_REF" | sed -E 's|.*/([^/@]+)@.*|\1|')
+            payload=$(python3 -c 'import json,os; print(json.dumps({"ref": os.environ["GITHUB_REF_NAME"], "inputs": {"coolify_version": os.environ["IN_VER"], "duration_minutes": os.environ["IN_DUR"], "free_disk_space": os.environ["IN_DISK"], "domain": os.environ["IN_DOM"], "panel_subdomain": os.environ["IN_SUB"], "enable_backup_sync": os.environ["ENABLE_SYNC"], "restore_snapshot": "latest", "auto_renew": "true"}}))')
+            for tk in "$GH_TOKEN" "$ACTIONS_TOKEN"; do
+              [ -z "$tk" ] && continue
+              local err
+              if err=$(curl -sS -w "\nHTTP:%{http_code}" --max-time 10 -X POST -H "Authorization: Bearer $tk" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/$wf_file/dispatches" \
+                -d "$payload" 2>&1); then
+                local code="${err##*HTTP:}"
+                if [ "$code" = "204" ] || [ "$code" = "200" ] || [ "$code" = "201" ]; then
+                  return 0
+                fi
+                echo "[WARN] Dispatch failed (HTTP $code): ${err%HTTP:*}"
+              fi
+            done
+            return 1
+          }
+
+          cat << 'BKEOF' > /tmp/run_backup.sh
+          #!/usr/bin/env bash
+          set -u
+          REASON="${1:-sync}"
+          [ "${ENABLE_SYNC:-false}" = "true" ] || exit 0
+          [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ] || exit 0
+
+          exec 9>/tmp/cf_router/backup.lock
+          if [ "$REASON" = "shutdown" ]; then
+            flock 9
+          elif ! flock -n 9; then
+            touch /tmp/cf_router/rt_dirty
+            exit 0
+          fi
+
+          get_data_hash() {
+            sudo find /var/lib/docker/volumes /data/coolify -maxdepth 5 \
+              -not -path '*/_live_dumps/*' -not -path '*/_container_diffs/*' \
+              -not -path '*/pg_wal/*' -not -path '*/pg_stat*' -not -path '*/coolify-redis/*' \
+              -not -name '*.log' -printf '%p:%s:%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}'
+          }
+
+          do_snapshot() {
+            local why="$1"
+            if [ "$why" = "5m-periodic" ] && [ -f /tmp/cf_router/last_data_hash ]; then
+              local cur_dh
+              cur_dh=$(get_data_hash)
+              if [ "$cur_dh" = "$(cat /tmp/cf_router/last_data_hash)" ]; then
+                echo "[5m-periodic] No changes detected — skipping upload (0s)."
+                return 0
+              fi
+            fi
+            local t0
+            t0=$(date +%s)
+            echo "[SYNC-BACKUP:${why}] Snapshotting /data/coolify + /var/lib/docker/volumes..."
+
+            sudo rm -rf /data/coolify/_live_dumps /data/coolify/_container_diffs
+            sudo mkdir -p /data/coolify/_live_dumps /data/coolify/_container_diffs
+
+            if sudo docker ps -q --filter "name=^/coolify-db$" | grep -q .; then
+              CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
+              CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_dump -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" --clean --if-exists --no-owner --no-acl 2>/dev/null | sudo tee /data/coolify/_live_dumps/coolify-db.sql >/dev/null || true
+            fi
+
+            for cid in $(sudo docker ps -q 2>/dev/null); do
+              cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
+              case "$cname" in
+                ""|coolify|coolify-db|coolify-redis|coolify-realtime|coolify-proxy|coolify-sentinel|cf-auto-proxy) continue ;;
+              esac
+              (
+                if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1'; then
+                  root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  [ -n "$root_pw" ] && sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
+                elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1'; then
+                  pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
+                elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
+                  sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
+                fi
+
+                diff_list=$(sudo docker diff "$cid" 2>/dev/null | awk '$1=="A" || $1=="C" {print $2}' | grep -vE '^/(tmp|var/tmp|var/cache|var/log|run|proc|sys|dev)(/|$)' || true)
+                if [ -n "$diff_list" ]; then
+                  echo "$diff_list" | sudo docker exec -i "$cid" sh -c 'tar --no-recursion -cpf - -T - 2>/dev/null || true' 2>/dev/null | sudo tee "/data/coolify/_container_diffs/${cname}.tar" >/dev/null || true
+                  sudo test -s "/data/coolify/_container_diffs/${cname}.tar" || sudo rm -f "/data/coolify/_container_diffs/${cname}.tar"
+                fi
+              ) &
+            done
+            wait
+
+            if [ "$why" = "shutdown" ]; then
+              sudo docker stop $(sudo docker ps -q) >/dev/null 2>&1 || true
+              sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
+              sudo rm -rf /data/coolify/_live_dumps
+            fi
+
+            sync
+            sudo rm -rf /tmp/bk_parts && mkdir -p /tmp/bk_parts
+            PATHS="/var/lib/docker/volumes /data/coolify"
+            sudo test -f /root/.ssh/authorized_keys && PATHS="$PATHS /root/.ssh/authorized_keys"
+            for hk in /etc/ssh/ssh_host_*; do
+              sudo test -f "$hk" && PATHS="$PATHS $hk"
+            done
+
+            sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+              --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
+              --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
+              --exclude='/data/coolify/backups/*' \
+              -cpf - $PATHS 2>/dev/null | python3 /tmp/gh_release_sync.py upload_stream /tmp/bk_parts
+            if [ "${PIPESTATUS[1]:-$?}" != "0" ]; then
+              /tmp/notify.sh "[ERROR] Backup upload failed (${why}) on ${PANEL_URL:-server}" &
+              rm -rf /tmp/bk_parts
+              return 1
+            fi
+            get_data_hash > /tmp/cf_router/last_data_hash 2>/dev/null || true
+            rm -rf /tmp/bk_parts
+            date +%s > /tmp/cf_router/last_bk_ts
+            local t1
+            t1=$(date +%s)
+            echo "[SYNC-BACKUP:${why}] Done in $((t1 - t0))s."
+          }
+
+          do_snapshot "$REASON"
+          if [ -f /tmp/cf_router/rt_dirty ]; then
+            rm -f /tmp/cf_router/rt_dirty
+            do_snapshot "realtime-queued"
+          fi
+          BKEOF
+          chmod +x /tmp/run_backup.sh
+
+          discover_app_hosts() {
+            {
+              sudo grep -rhoE 'Host\(`[^`]+`\)' /data/coolify/proxy/dynamic/ 2>/dev/null || true
+              sudo docker ps -q 2>/dev/null | xargs -r sudo docker inspect --format '{{json .Config.Labels}}' 2>/dev/null | grep -oE 'Host\(`[^`]+`\)' || true
+            } | sed -E 's/Host\(`([^`]+)`\)/\1/' | grep -E '\.' | grep -vE "^(localhost|127\.0\.0\.1|.*\.localhost|${PANEL_SUB}\.${ROOT_DOMAIN})$" | sort -u || true
+          }
+
+          sync_app_routes() {
+            local hosts
+            hosts=$(discover_app_hosts)
+            local hosts_hash
+            hosts_hash=$(echo "$hosts" | sha256sum | awk '{print $1}')
+            if [ -f /tmp/cf_router/last_hash ] && [ "$(cat /tmp/cf_router/last_hash)" = "$hosts_hash" ]; then
+              return 0
+            fi
+
+            python3 - "$hosts" "$ROOT_DOMAIN" "$PANEL_SUB" << 'PYEOF'
+          import re, sys
+
+          hosts = [h.strip() for h in sys.argv[1].splitlines() if h.strip()]
+          root_domain = sys.argv[2].strip().lower()
+          panel_sub = sys.argv[3].strip().lower()
+
+          used_subs = {panel_sub}
+          mappings = []
+
+          for h in hosts:
+              hl = h.lower()
+              first_lbl = re.sub(r'[^a-z0-9-]', '-', hl.split('.')[0]).strip('-')
+              clean_lbl = re.sub(r'-[a-z0-9]{16,}$', '', first_lbl).strip('-')
+              clean_lbl = re.sub(r'(?:-[0-9a-f]{4,})?(?:-\d{1,3}){4}$', '', clean_lbl).strip('-')
+              parts = clean_lbl.split('-')
+              if len(parts) == 2 and parts[0] == parts[1]:
+                  clean_lbl = parts[0]
+              has_random_id = (clean_lbl != first_lbl and len(clean_lbl) >= 2)
+
+              if hl.endswith('.' + root_domain) and not has_random_id:
+                  sub = hl[:-(len(root_domain) + 1)]
+                  used_subs.add(sub)
+                  mappings.append((h, hl, False))
+              else:
+                  base = clean_lbl or 'app'
+                  sub = base
+                  idx = 2
+                  while sub in used_subs:
+                      sub = f"{base}-{idx}"
+                      idx += 1
+                  used_subs.add(sub)
+                  public_host = f"{sub}.{root_domain}"
+                  mappings.append((h, public_host, True))
+
+          with open('/tmp/cf_router/app_map.txt', 'w', encoding='utf-8') as f:
+              for orig, pub, _ in mappings:
+                  f.write(f"{orig}\t{pub}\n")
+
+          servers = [f"""
+            server {{
+              listen 127.0.0.1:8800;
+              server_name {panel_sub}.{root_domain};
+              client_max_body_size 512M;
+              location /app/ {{
+                proxy_pass http://127.0.0.1:6001;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+              location /terminal/ws {{
+                proxy_pass http://127.0.0.1:6002;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+              location / {{
+                proxy_pass http://127.0.0.1:8000;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}"""]
+
+          for orig, pub, needs_alias in mappings:
+              if needs_alias:
+                  servers.append(f"""
+            server {{
+              listen 127.0.0.1:8800;
+              server_name {pub};
+              client_max_body_size 512M;
+              location / {{
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host {orig};
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}""")
+
+          nginx_conf = f"""events {{ worker_connections 1024; }}
+          http {{
+            server_names_hash_bucket_size 256;
+            map $http_upgrade $connection_upgrade {{
+              default upgrade;
+              '' close;
+            }}
+            {"".join(servers)}
+            server {{
+              listen 127.0.0.1:8800 default_server;
+              client_max_body_size 512M;
+              location / {{
+                proxy_pass http://127.0.0.1:80;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto https;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection $connection_upgrade;
+              }}
+            }}
+          }}
+          """
+          with open('/tmp/cf_router/nginx.conf', 'w', encoding='utf-8') as f:
+              f.write(nginx_conf)
+          PYEOF
+
+            if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
+              sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1
+              echo "$hosts_hash" > /tmp/cf_router/last_hash
+
+              while IFS=$'\t' read -r orig pub; do
+                [ -z "$orig" ] && continue
+                local url="https://${pub}"
+                if ! grep -q "| ${url} |" "$GITHUB_STEP_SUMMARY" 2>/dev/null; then
+                  echo "=========================================================="
+                  echo " APP AUTO-LINKED!"
+                  echo " Public URL   : ${url}"
+                  echo " Coolify Host : ${orig}"
+                  echo "=========================================================="
+                  echo "| \`${pub%%.*}\` | ${url} | \`${orig}\` |" >> "$GITHUB_STEP_SUMMARY"
+                  /tmp/notify.sh "App Auto-Linked: ${url}" &
+                fi
+              done < /tmp/cf_router/app_map.txt
+            else
+              echo "[ERROR] Nginx config test failed!"
+            fi
+          }
+
+          auto_patch_wordpress() {
+            for cid in $(sudo docker ps -q 2>/dev/null); do
+              if ! sudo docker exec "$cid" test -f /var/www/html/wp-config.php 2>/dev/null; then
+                continue
+              fi
+
+              local wp_host=""
+              wp_host=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null | grep '^WP_DOMAIN=' | head -n1 | cut -d= -f2- || true)
+              if [ -z "$wp_host" ]; then
+                wp_host=$(sudo docker inspect --format '{{json .Config.Labels}}' "$cid" 2>/dev/null | grep -oE 'Host\(`[^`]+`\)' | head -n1 | sed -E 's/Host\(`([^`]+)`\)/\1/' || true)
+              fi
+              [ -z "$wp_host" ] && continue
+
+              local pub_host="$wp_host"
+              if [ -f /tmp/cf_router/app_map.txt ]; then
+                local mapped
+                mapped=$(awk -F'\t' -v h="$wp_host" '$1==h {print $2; exit}' /tmp/cf_router/app_map.txt || true)
+                [ -n "$mapped" ] && pub_host="$mapped"
+              fi
+
+              local app_url="https://${pub_host}"
+              local stamp_file="/tmp/cf_router/wp_patched_${cid}"
+              if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$app_url" ] && sudo docker exec "$cid" grep -q "HTTP_HOST.*${pub_host}" /var/www/html/wp-config.php 2>/dev/null; then
+                continue
+              fi
+
+              local tmp_cfg="/tmp/cf_router/wp_cfg_${cid}.php"
+              if sudo docker cp "${cid}:/var/www/html/wp-config.php" "$tmp_cfg" 2>/dev/null; then
+                sudo chown "$(id -u):$(id -g)" "$tmp_cfg"
+                sudo chmod 644 "$tmp_cfg"
+                python3 - "$tmp_cfg" "$app_url" "$pub_host" << 'PYEOF'
+          import re, sys
+          path, url, host = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(path, 'r', encoding='utf-8') as f:
+              content = f.read()
+          content = re.sub(
+              r"\n?// AUTO_CF_HTTPS_FIX_START.*?// AUTO_CF_HTTPS_FIX_END\n?",
+              "\n",
+              content,
+              flags=re.DOTALL,
+          )
+          inject = (
+              "\n// AUTO_CF_HTTPS_FIX_START\n"
+              "$_SERVER['HTTPS'] = 'on';\n"
+              f"$_SERVER['HTTP_HOST'] = '{host}';\n"
+              f"if (!defined('WP_HOME')) define('WP_HOME', '{url}');\n"
+              f"if (!defined('WP_SITEURL')) define('WP_SITEURL', '{url}');\n"
+              "// AUTO_CF_HTTPS_FIX_END\n"
+          )
+          if content.startswith('<?php'):
+              content = '<?php' + inject + content[5:]
+          else:
+              content = '<?php' + inject + '?>\n' + content
+          with open(path, 'w', encoding='utf-8') as f:
+              f.write(content)
+          PYEOF
+                sudo docker cp "$tmp_cfg" "${cid}:/var/www/html/wp-config.php"
+                sudo docker exec "$cid" chown www-data:www-data /var/www/html/wp-config.php 2>/dev/null || true
+                echo "$app_url" > "$stamp_file"
+                echo "[AUTO-WP-FIX] Patched HTTPS, HTTP_HOST & WP_HOME/WP_SITEURL ($app_url) in container $cid"
+                rm -f "$tmp_cfg"
+              fi
+            done
+          }
+
+          # Watch app/service/theme/plugin changes (exclude coolify-db/redis heartbeats & _live_dumps)
+          get_struct_hash() {
+            {
+              sudo docker ps -a --format '{{.Names}}:{{.State}}' 2>/dev/null | sort
+              sudo docker volume ls -q 2>/dev/null | sort
+              sudo find /data/coolify/databases /data/coolify/services /data/coolify/applications -maxdepth 4 -printf '%p:%T@\n' 2>/dev/null | sort
+              sudo sh -c 'stat -c "%n:%Y" /var/lib/docker/volumes/*/_data/wp-content/* /var/lib/docker/volumes/*/_data/wp-content/themes/* /var/lib/docker/volumes/*/_data/wp-content/plugins/* 2>/dev/null' | sort
+            } | sha256sum | awk '{print $1}'
+          }
+
+          if [ "$ENABLE_SYNC" = "true" ]; then
+            get_struct_hash > /tmp/cf_router/last_struct_hash
+            (
+              sudo docker events --filter 'type=container' --filter 'type=volume' --format '{{.Type}}|{{.Action}}|{{.Actor.Attributes.name}}' 2>/dev/null | while IFS='|' read -r etype eact ename; do
+                case "$eact" in
+                  create|start|destroy|die|remove)
+                    [[ "$ename" == "cf-auto-proxy" ]] && continue
+                    date +%s > /tmp/cf_router/rt_pending
+                    echo "[REALTIME-WATCH] Detected ${etype}:${eact} (${ename:-unnamed})"
+                    ;;
+                esac
+              done
+            ) &
+          fi
+
+          DURATION="$DURATION_INPUT"
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -gt 350 ]; then
+            DURATION=350
+          fi
+          TOTAL_SECONDS=$((DURATION * 60))
+          START_EPOCH=$(date +%s)
+          ELAPSED=0
+          NEXT_HEAL_EPOCH=$((START_EPOCH + 30))
+          NEXT_5M_EPOCH=$((START_EPOCH + 300))
+
+          echo "Watchdog active for ${DURATION} minutes (Realtime Whole-State Sync + 5m Safety Sync)..."
+          while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
+            sleep 3
+            NOW_EPOCH=$(date +%s)
+            ELAPSED=$((NOW_EPOCH - START_EPOCH))
+
+            CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
+            if [ -z "$CF_PID" ] || ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "[WARN] cloudflared exited; restarting..."
+              start_tunnel
+            fi
+
+            sync_app_routes || true
+            auto_patch_wordpress || true
+
+            if [ "$NOW_EPOCH" -ge "$NEXT_HEAL_EPOCH" ]; then
+              NEXT_HEAL_EPOCH=$((NOW_EPOCH + 30))
+              for cname in $(sudo docker ps -a --filter "status=exited" --filter "status=dead" --format '{{.Names}}|{{.Status}}' 2>/dev/null | grep -vE 'Exited \(0\)' | cut -d'|' -f1); do
+                [ -z "$cname" ] && continue
+                echo "[SELF-HEAL] Restarting crashed container: $cname"
+                sudo docker restart "$cname" >/dev/null 2>&1 || true
+                /tmp/notify.sh "[SELF-HEAL] Restarted crashed container: ${cname}" &
+              done
+              for cname in $(sudo docker ps --filter "health=unhealthy" --format '{{.Names}}' 2>/dev/null); do
+                [ -z "$cname" ] && continue
+                echo "[SELF-HEAL] Restarting unhealthy container: $cname"
+                sudo docker restart "$cname" >/dev/null 2>&1 || true
+                /tmp/notify.sh "[SELF-HEAL] Restarted unhealthy container: ${cname}" &
+              done
+            fi
+
+            if [ "$AUTO_RENEW" = "true" ] && [ "$TOTAL_SECONDS" -ge 300 ] && [ "$ELAPSED" -ge $((TOTAL_SECONDS - 180)) ] && [ ! -f /tmp/cf_router/renew_dispatched ]; then
+              touch /tmp/cf_router/renew_dispatched
+              echo "[24/7-RENEW] Starting rolling overlap handoff (3m before shutdown)..."
+              if [ "$ENABLE_SYNC" = "true" ] && [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ]; then
+                /tmp/run_backup.sh "pre-renew" || true
+              fi
+              if dispatch_next_session; then
+                touch /tmp/cf_router/renew_ok
+                echo "[24/7-RENEW] Next session triggered! Keeping this tunnel live for ~150s while new runner boots (zero drop)..."
+                /tmp/notify.sh "Rolling Handoff Started (24/7): ${PANEL_URL}" &
+              else
+                echo "[WARN] Rolling auto-renew dispatch failed; will retry on shutdown."
+              fi
+            fi
+
+            if [ "$ENABLE_SYNC" = "true" ] && [ ! -f /tmp/cf_router/renew_ok ]; then
+              cur_struct=$(get_struct_hash)
+              if [ -f /tmp/cf_router/last_struct_hash ] && [ "$cur_struct" != "$(cat /tmp/cf_router/last_struct_hash)" ]; then
+                echo "$cur_struct" > /tmp/cf_router/last_struct_hash
+                date +%s > /tmp/cf_router/rt_pending
+              fi
+
+              if [ -f /tmp/cf_router/rt_pending ]; then
+                now_ts=$(date +%s)
+                pend_ts=$(cat /tmp/cf_router/rt_pending 2>/dev/null || echo "$now_ts")
+                last_bk=$(cat /tmp/cf_router/last_bk_ts 2>/dev/null || echo 0)
+                if [ $((now_ts - pend_ts)) -ge 10 ] && [ $((now_ts - last_bk)) -ge 25 ]; then
+                  rm -f /tmp/cf_router/rt_pending
+                  echo "[REALTIME-SYNC] Change settled — uploading whole-state snapshot..."
+                  /tmp/run_backup.sh "realtime" &
+                fi
+              fi
+
+              if [ "$NOW_EPOCH" -ge "$NEXT_5M_EPOCH" ]; then
+                NEXT_5M_EPOCH=$((NOW_EPOCH + 300))
+                echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing whole-state snapshot to $GH_REPO..."
+                /tmp/run_backup.sh "5m-periodic" &
+              fi
+            fi
+          done
+          if [ -f /tmp/cf_router/renew_ok ]; then
+            echo "[24/7-RENEW] Handing off Cloudflare Tunnel to new session..."
+            CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
+            [ -n "$CF_PID" ] && kill "$CF_PID" 2>/dev/null || true
+          fi
+          echo "Requested duration (${DURATION}m) reached. Shutting down."
+
+      - name: Final Clean Shutdown Snapshot & 24/7 Auto-Renew
+        if: ${{ always() }}
+        env:
+          ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          AUTO_RENEW: ${{ inputs.auto_renew }}
+          JOB_STATUS: ${{ job.status }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+          ACTIONS_TOKEN: ${{ github.token }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          IN_VER: ${{ inputs.coolify_version }}
+          IN_DUR: ${{ inputs.duration_minutes }}
+          IN_DISK: ${{ inputs.free_disk_space }}
+          IN_DOM: ${{ inputs.domain }}
+          IN_SUB: ${{ inputs.panel_subdomain }}
+        run: |
+          if [ -f /tmp/cf_router/renew_ok ] && [ "$JOB_STATUS" != "cancelled" ]; then
+            echo "[24/7-RENEW] Rolling overlap already synced & handed off — exiting cleanly."
+            exit 0
+          fi
+          if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
+            /tmp/run_backup.sh "shutdown" || true
+          fi
+          if [ "$AUTO_RENEW" = "true" ] && [ "$JOB_STATUS" != "cancelled" ]; then
+            WF_FILE=$(echo "$GITHUB_WORKFLOW_REF" | sed -E 's|.*/([^/@]+)@.*|\1|')
+            echo "[24/7-RENEW] Dispatching next session for $WF_FILE on $GITHUB_REF_NAME..."
+            PAYLOAD=$(python3 -c 'import json,os; print(json.dumps({"ref": os.environ["GITHUB_REF_NAME"], "inputs": {"coolify_version": os.environ["IN_VER"], "duration_minutes": os.environ["IN_DUR"], "free_disk_space": os.environ["IN_DISK"], "domain": os.environ["IN_DOM"], "panel_subdomain": os.environ["IN_SUB"], "enable_backup_sync": os.environ["ENABLE_SYNC"], "restore_snapshot": "latest", "auto_renew": "true"}}))')
+            OK=0
+            for TK in "$GH_TOKEN" "$ACTIONS_TOKEN"; do
+              [ -z "$TK" ] && continue
+              if curl -fsS -X POST -H "Authorization: Bearer $TK" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/$WF_FILE/dispatches" \
+                -d "$PAYLOAD" >/dev/null 2>&1; then
+                OK=1
+                break
+              fi
+            done
+            if [ "$OK" = "1" ]; then
+              echo "[24/7-RENEW] Next session triggered successfully!"
+              [ -x /tmp/notify.sh ] && /tmp/notify.sh "Session Renewed (24/7): https://${IN_SUB}.${IN_DOM}" || true
+            else
+              echo "[WARN] Auto-renew failed (check token 'workflow' permission or repo Actions permissions)."
+              [ -x /tmp/notify.sh ] && /tmp/notify.sh "[WARN] Auto-renew dispatch failed for ${IN_SUB}.${IN_DOM}" || true
+            fi
+          fi
