@@ -569,10 +569,15 @@ jobs:
             payload=$(python3 -c 'import json,os; print(json.dumps({"ref": os.environ["GITHUB_REF_NAME"], "inputs": {"dokploy_version": os.environ["IN_VER"], "duration_minutes": os.environ["IN_DUR"], "free_disk_space": os.environ["IN_DISK"], "domain": os.environ["IN_DOM"], "panel_subdomain": os.environ["IN_SUB"], "enable_backup_sync": os.environ["ENABLE_SYNC"], "restore_snapshot": "latest", "auto_renew": "true"}}))')
             for tk in "$GH_TOKEN" "$ACTIONS_TOKEN"; do
               [ -z "$tk" ] && continue
-              if curl -fsS --max-time 10 -X POST -H "Authorization: Bearer $tk" -H "Accept: application/vnd.github+json" \
+              local err
+              if err=$(curl -sS -w "\nHTTP:%{http_code}" --max-time 10 -X POST -H "Authorization: Bearer $tk" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/$wf_file/dispatches" \
-                -d "$payload" >/dev/null 2>&1; then
-                return 0
+                -d "$payload" 2>&1); then
+                local code="${err##*HTTP:}"
+                if [ "$code" = "204" ] || [ "$code" = "200" ] || [ "$code" = "201" ]; then
+                  return 0
+                fi
+                echo "[WARN] Dispatch failed (HTTP $code): ${err%HTTP:*}"
               fi
             done
             return 1
@@ -886,12 +891,16 @@ jobs:
             DURATION=350
           fi
           TOTAL_SECONDS=$((DURATION * 60))
+          START_EPOCH=$(date +%s)
           ELAPSED=0
+          NEXT_HEAL_EPOCH=$((START_EPOCH + 30))
+          NEXT_5M_EPOCH=$((START_EPOCH + 300))
 
           echo "Watchdog active for ${DURATION} minutes (Realtime Full-Engine Sync + 5m Safety Sync)..."
           while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
             sleep 3
-            ELAPSED=$((ELAPSED + 3))
+            NOW_EPOCH=$(date +%s)
+            ELAPSED=$((NOW_EPOCH - START_EPOCH))
 
             CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
             if [ -z "$CF_PID" ] || ! kill -0 "$CF_PID" 2>/dev/null; then
@@ -902,7 +911,8 @@ jobs:
             sync_app_routes || true
             auto_patch_wordpress || true
 
-            if [ $((ELAPSED % 30)) -eq 0 ]; then
+            if [ "$NOW_EPOCH" -ge "$NEXT_HEAL_EPOCH" ]; then
+              NEXT_HEAL_EPOCH=$((NOW_EPOCH + 30))
               for cname in $(sudo docker ps -a --filter "status=exited" --filter "status=dead" --format '{{.Names}}|{{.Status}}' 2>/dev/null | grep -vE 'Exited \(0\)' | cut -d'|' -f1); do
                 [ -z "$cname" ] && continue
                 echo "[SELF-HEAL] Restarting crashed container: $cname"
@@ -950,7 +960,8 @@ jobs:
                 fi
               fi
 
-              if [ $((ELAPSED % 300)) -eq 0 ]; then
+              if [ "$NOW_EPOCH" -ge "$NEXT_5M_EPOCH" ]; then
+                NEXT_5M_EPOCH=$((NOW_EPOCH + 300))
                 echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing full-engine snapshot to $GH_REPO..."
                 /tmp/run_backup.sh "5m-periodic" &
               fi
