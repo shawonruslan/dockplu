@@ -19,9 +19,9 @@ on:
         default: true
         type: boolean
       domain:
-        description: 'Your Cloudflare root domain (e.g. metahawladar.dpdns.org)'
-        required: true
-        default: 'metahawladar.dpdns.org'
+        description: 'Cloudflare root domain (keep "auto" to auto-detect from tunnel)'
+        required: false
+        default: 'auto'
         type: string
       panel_subdomain:
         description: 'Subdomain routed to Coolify dashboard (port 8000)'
@@ -74,14 +74,15 @@ jobs:
           done
 
           cat << 'PYEOF' > /tmp/gh_release_sync.py
-          import concurrent.futures, glob, json, os, shutil, subprocess, sys
+          import concurrent.futures, glob, hashlib, json, os, shutil, subprocess, sys, threading, time
 
-          MAX_PARTS_PER_REPO = 4  # 4 x 1.8 GB = ~7.2 GB per private repo
-          TAG_MAP = {"latest": "coolify-state-v2", "prev-1": "coolify-state-prev-1", "prev-2": "coolify-state-prev-2"}
-          TAG = TAG_MAP.get(os.environ.get("RESTORE_VER", "latest"), "coolify-state-v2")
+          CHUNK_LIMIT = 500 * 1024 * 1024  # 500 MiB chunks for fast parallel upload/restore
+          MAX_PARTS_PER_REPO = 15  # 15 x 500 MiB = ~7.5 GB per private repo
+          TAG_MAP = {"latest": "coolify-state-snapshot", "prev-1": "coolify-state-prev-1", "prev-2": "coolify-state-prev-2"}
+          TAG = TAG_MAP.get(os.environ.get("RESTORE_VER", "latest"), "coolify-state-snapshot")
           PREFIX = "coolify-state.tar.zst."
           REL_TITLE = "Coolify Whole-State Snapshot"
-          REL_BODY = "Complete /data/coolify + /var/lib/docker/volumes + SSH snapshot"
+          REL_BODY = "Complete /data/coolify + /var/lib/docker/volumes snapshot"
 
           def resolve_via_public_dns(host):
               for dns in ("1.1.1.1", "8.8.8.8"):
@@ -136,34 +137,50 @@ jobs:
               print(f"[WARN] Could not auto-create {target_repo} (token needs repo-create permission); using {base_repo}.")
               return base_repo
 
+          def ensure_not_empty(target_repo, token):
+              c = api_req("GET", f"https://api.github.com/repos/{target_repo}/commits?per_page=1", token)
+              if c.returncode == 0 and c.stdout.strip().startswith("[") and len(json.loads(c.stdout)) > 0:
+                  return
+              import base64
+              readme_b64 = base64.b64encode(b"# Backup Storage\n").decode("ascii")
+              ir = api_req("PUT", f"https://api.github.com/repos/{target_repo}/contents/README.md", token, data={"message": "Initialize backup repository", "content": readme_b64})
+              if ir.returncode == 0:
+                  print(f"[AUTO-INIT] Initialized empty repo {target_repo} with README.md")
+
           def get_or_create_release(target_repo, token, tag_name=None):
               t = tag_name or TAG
               r = api_req("GET", f"https://api.github.com/repos/{target_repo}/releases/tags/{t}", token)
               if r.returncode == 0:
                   return json.loads(r.stdout)
               cr = api_req("POST", f"https://api.github.com/repos/{target_repo}/releases", token, data={"tag_name": t, "name": f"{REL_TITLE} ({t})", "body": REL_BODY})
+              if cr.returncode != 0 and "422" in (cr.stderr or ""):
+                  ensure_not_empty(target_repo, token)
+                  r2 = api_req("GET", f"https://api.github.com/repos/{target_repo}/releases/tags/{t}", token)
+                  if r2.returncode == 0:
+                      return json.loads(r2.stdout)
+                  cr = api_req("POST", f"https://api.github.com/repos/{target_repo}/releases", token, data={"tag_name": t, "name": f"{REL_TITLE} ({t})", "body": REL_BODY})
               if cr.returncode != 0:
-                  print(f"[ERROR] Failed to create release in {target_repo}: {cr.stderr.strip()}")
-                  sys.exit(1)
+                  raise RuntimeError(f"Release error on {target_repo}: {cr.stderr}")
               return json.loads(cr.stdout)
 
           def download_asset(asset_url, out_p, token):
-              cmd = ["curl", "-fsSL", "--http2", "-L", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream", "-o", out_p]
-              cmd.extend(curl_opts())
-              cmd.append(asset_url)
-              dl = subprocess.run(cmd, capture_output=True, text=True)
+              tmp_p = out_p + ".part"
+              dl = subprocess.run(["curl", "-fsSL", "--http2", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream"] + curl_opts() + ["-o", tmp_p, asset_url], capture_output=True, text=True)
               if dl.returncode != 0:
+                  if os.path.exists(tmp_p):
+                      os.remove(tmp_p)
                   raise RuntimeError(f"Failed downloading {os.path.basename(out_p)}: {dl.stderr}")
+              os.replace(tmp_p, out_p)
               return os.path.getsize(out_p)
 
           def upload_files_to_tag(base_repo, token, tag_name, files):
-              rel_cache = {}
-              base_rel = get_or_create_release(base_repo, token, tag_name)
-              rel_cache[base_repo] = base_rel
-              uploaded_parts = []
-              total = 0
-              for idx, fpath in enumerate(sorted(files)):
-                  bname = os.path.basename(fpath)
+              if not files:
+                  return
+              rel_cache = {base_repo: get_or_create_release(base_repo, token, tag_name)}
+              files = sorted(files)
+              meta_list = []
+              for idx, fp in enumerate(files):
+                  bname = os.path.basename(fp)
                   desired_repo = shard_repo(base_repo, idx // MAX_PARTS_PER_REPO)
                   actual_repo = ensure_repo(desired_repo, base_repo, token)
                   if actual_repo not in rel_cache:
@@ -172,55 +189,166 @@ jobs:
                   for a in rel.get("assets", []):
                       if a["name"] == f"new_{bname}":
                           api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
-                  up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel['id']}/assets?name=new_{bname}"
-                  up = api_req("POST", up_url, token, file_path=fpath)
+                  meta_list.append((fp, bname, actual_repo, rel["id"]))
+
+              def _up(item):
+                  fp, bname, actual_repo, rel_id = item
+                  up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel_id}/assets?name=new_{bname}"
+                  up = api_req("POST", up_url, token, file_path=fp)
                   if up.returncode != 0:
-                      return False
-                  aid = json.loads(up.stdout)["id"]
-                  sz = os.path.getsize(fpath)
-                  uploaded_parts.append({"name": bname, "repo": actual_repo, "size": sz, "asset_id": aid})
-                  total += sz
+                      raise RuntimeError(f"Failed uploading {bname}: {up.stderr}")
+                  return {"name": bname, "repo": actual_repo, "size": os.path.getsize(fp), "asset_id": json.loads(up.stdout)["id"]}
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                  uploaded_parts = list(ex.map(_up, meta_list))
+
               for trepo, rel in rel_cache.items():
                   for a in rel.get("assets", []):
-                      if a["name"].startswith(PREFIX) or a["name"] == "manifest.json":
+                      if not a["name"].startswith("new_"):
                           api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
               for p in uploaded_parts:
-                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"], "label": p["name"]})
-              mpath = f"/tmp/_m_{tag_name}.json"
+                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"]})
+              mpath = os.path.join(os.path.dirname(files[0]), "_hist_manifest.json")
               with open(mpath, "w") as mf:
                   json.dump({"version": 3, "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in uploaded_parts]}, mf)
               api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=manifest.json", token, file_path=mpath)
               os.remove(mpath)
-              return True
+
+          def safe_vol_id(vol_name):
+              return hashlib.md5(vol_name.encode("utf-8")).hexdigest()[:12]
+
+          def parallel_upload_stdin(base_repo, token, target_dir, prefix, start_shard_offset=0):
+              os.makedirs(target_dir, exist_ok=True)
+              rel_cache = {base_repo: get_or_create_release(base_repo, token, TAG_MAP["latest"])}
+              lock = threading.Lock()
+              sem = threading.Semaphore(6)
+              futures = []
+              idx = 0
+              buf_size = 8 * 1024 * 1024
+
+              def _upload_chunk(chunk_path, bname, actual_repo, rel_id, size_bytes):
+                  try:
+                      up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel_id}/assets?name=new_{bname}"
+                      up = api_req("POST", up_url, token, file_path=chunk_path)
+                      if up.returncode != 0:
+                          raise RuntimeError(f"Upload failed for {bname} to {actual_repo}: {up.stderr.strip()}")
+                      aid = json.loads(up.stdout)["id"]
+                      return {"name": bname, "repo": actual_repo, "size": size_bytes, "asset_id": aid}
+                  finally:
+                      if os.path.exists(chunk_path):
+                          os.remove(chunk_path)
+                      sem.release()
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                  while True:
+                      sem.acquire()
+                      suffix = chr(97 + (idx // 26) % 26) + chr(97 + idx % 26)
+                      if idx >= 676:
+                          suffix = chr(97 + (idx // 676)) + suffix
+                      bname = f"{prefix}{suffix}"
+                      chunk_path = os.path.join(target_dir, bname)
+                      written = 0
+                      with open(chunk_path, "wb") as out_f:
+                          while written < CHUNK_LIMIT:
+                              to_read = min(buf_size, CHUNK_LIMIT - written)
+                              data = sys.stdin.buffer.read(to_read)
+                              if not data:
+                                  break
+                              out_f.write(data)
+                              written += len(data)
+                      if written == 0:
+                          os.remove(chunk_path)
+                          sem.release()
+                          break
+
+                      with lock:
+                          desired_repo = shard_repo(base_repo, (start_shard_offset + idx) // MAX_PARTS_PER_REPO)
+                          actual_repo = ensure_repo(desired_repo, base_repo, token)
+                          if actual_repo not in rel_cache:
+                              rel_cache[actual_repo] = get_or_create_release(actual_repo, token, TAG_MAP["latest"])
+                          rel = rel_cache[actual_repo]
+                          for a in rel.get("assets", []):
+                              if a["name"] == f"new_{bname}":
+                                  api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
+                          rel_id = rel["id"]
+
+                      futures.append(ex.submit(_upload_chunk, chunk_path, bname, actual_repo, rel_id, written))
+                      idx += 1
+
+                  uploaded_parts = [f.result() for f in futures]
+
+              uploaded_parts.sort(key=lambda x: x["name"])
+              return uploaded_parts, rel_cache
 
           mode = sys.argv[1]
-          base_repo = os.environ["GH_REPO"]
-          token = os.environ["GH_TOKEN"]
           target_dir = sys.argv[2]
+          token = os.environ["GH_TOKEN"]
+          base_repo = os.environ["GH_REPO"]
 
           if mode == "download":
-              dl_tag = TAG_MAP.get(os.environ.get("RESTORE_VER", "latest"), "coolify-state-v2")
+              os.makedirs(target_dir, exist_ok=True)
+              dl_tag = TAG
               r = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{dl_tag}", token)
+              if r.returncode != 0 and dl_tag != TAG_MAP["latest"]:
+                  print(f"[ROLLBACK] Snapshot '{dl_tag}' not found — falling back to 'latest'.")
+                  dl_tag = TAG_MAP["latest"]
+                  r = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{dl_tag}", token)
               if r.returncode != 0:
-                  print(f"No release '{dl_tag}' found yet in {base_repo} (fresh run).")
+                  print("No existing snapshot release found (fresh run).")
                   sys.exit(2)
               rel = json.loads(r.stdout)
+
+              v4_asset = next((a for a in rel.get("assets", []) if a["name"] == "vol_manifest.json"), None)
+              if v4_asset:
+                  mpath = os.path.join(target_dir, "vol_manifest.json")
+                  download_asset(v4_asset["url"], mpath, token)
+                  with open(mpath, "r") as f:
+                      v4 = json.load(f)
+                  with open(os.path.join(target_dir, "_fmt"), "w") as ff:
+                      ff.write("v4")
+                  rel_cache = {base_repo: rel}
+                  tasks = []
+                  all_entries = []
+                  if v4.get("core"):
+                      all_entries.append(("core", v4["core"]))
+                  for vname, vinfo in v4.get("volumes", {}).items():
+                      all_entries.append((f"vol:{vname}", vinfo))
+                  for _, info in all_entries:
+                      for part in info.get("parts", []):
+                          prepo = part["repo"]
+                          if prepo not in rel_cache:
+                              rr = api_req("GET", f"https://api.github.com/repos/{prepo}/releases/tags/{dl_tag}", token)
+                              if rr.returncode != 0:
+                                  print(f"[ERROR] Missing shard repo {prepo}")
+                                  sys.exit(1)
+                              rel_cache[prepo] = json.loads(rr.stdout)
+                          asset = next((a for a in rel_cache[prepo].get("assets", []) if a["name"] == part["name"]), None)
+                          if not asset:
+                              print(f"[ERROR] Missing part {part['name']} in {prepo}")
+                              sys.exit(1)
+                          tasks.append((asset["url"], os.path.join(target_dir, part["name"])))
+                  total = 0
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                      futs = [ex.submit(download_asset, u, p, token) for u, p in tasks]
+                      for fut in concurrent.futures.as_completed(futs):
+                          total += fut.result()
+                  print(f"Downloaded v4 incremental snapshot ({len(tasks)} part(s), {total:,} bytes) from '{dl_tag}'")
+                  sys.exit(0)
+
               manifest_asset = next((a for a in rel.get("assets", []) if a["name"] == "manifest.json"), None)
               tasks = []
-              os.makedirs(target_dir, exist_ok=True)
               if manifest_asset:
-                  mpath = os.path.join(target_dir, "_manifest.json")
+                  mpath = os.path.join(target_dir, "manifest.json")
                   download_asset(manifest_asset["url"], mpath, token)
                   with open(mpath, "r") as mf:
                       manifest = json.load(mf)
-                  os.remove(mpath)
                   rel_cache = {base_repo: rel}
                   for part in manifest.get("parts", []):
                       prepo = part["repo"]
                       if prepo not in rel_cache:
                           rr = api_req("GET", f"https://api.github.com/repos/{prepo}/releases/tags/{dl_tag}", token)
                           if rr.returncode != 0:
-                              print(f"[ERROR] Missing shard release in {prepo}")
+                              print(f"[ERROR] Missing shard repo {prepo}")
                               sys.exit(1)
                           rel_cache[prepo] = json.loads(rr.stdout)
                       asset = next((a for a in rel_cache[prepo].get("assets", []) if a["name"] == part["name"]), None)
@@ -236,12 +364,88 @@ jobs:
                   print("No snapshot parts found in release (fresh run).")
                   sys.exit(2)
 
+              with open(os.path.join(target_dir, "_parts.json"), "w") as pf:
+                  json.dump([os.path.basename(p) for _, p in tasks], pf)
+              with open(os.path.join(target_dir, "_fmt"), "w") as ff:
+                  ff.write("v3")
+
               total = 0
-              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
                   futs = [ex.submit(download_asset, u, p, token) for u, p in tasks]
                   for fut in concurrent.futures.as_completed(futs):
                       total += fut.result()
               print(f"Downloaded {len(tasks)} snapshot part(s) from '{dl_tag}' ({total:,} bytes total)")
+              sys.exit(0)
+
+          elif mode == "feed_stream":
+              with open(os.path.join(target_dir, "_parts.json"), "r") as pf:
+                  part_names = json.load(pf)
+              rc_path = os.path.join(target_dir, "dl_rc")
+              for pname in part_names:
+                  ppath = os.path.join(target_dir, pname)
+                  while not os.path.exists(ppath):
+                      if os.path.exists(rc_path):
+                          with open(rc_path, "r") as rf:
+                              rc = rf.read().strip()
+                          if rc and rc != "0" and not os.path.exists(ppath):
+                              sys.stderr.write(f"[ERROR] Downloader failed with rc={rc} before {pname}\n")
+                              sys.exit(1)
+                      time.sleep(0.1)
+                  with open(ppath, "rb") as f:
+                      while True:
+                          buf = f.read(8 * 1024 * 1024)
+                          if not buf:
+                              break
+                          sys.stdout.buffer.write(buf)
+                  sys.stdout.buffer.flush()
+                  os.remove(ppath)
+              sys.exit(0)
+
+          elif mode == "restore_v4":
+              with open(os.path.join(target_dir, "vol_manifest.json"), "r") as mf:
+                  v4 = json.load(mf)
+              rc_path = os.path.join(target_dir, "dl_rc")
+              hash_dir = "/tmp/cf_router/vol_hashes"
+              os.makedirs(hash_dir, exist_ok=True)
+              subprocess.run(["sudo", "mkdir", "-p", "/var/lib/docker/volumes"], check=True)
+
+              def _extract_entry(parts, dest_dir, hash_key, hash_val):
+                  for pt in parts:
+                      ppath = os.path.join(target_dir, pt["name"])
+                      while not os.path.exists(ppath):
+                          if os.path.exists(rc_path):
+                              with open(rc_path, "r") as rf:
+                                  rc = rf.read().strip()
+                              if rc and rc != "0" and not os.path.exists(ppath):
+                                  raise RuntimeError(f"Download failed before {pt['name']}")
+                          time.sleep(0.1)
+                  if dest_dir != "/":
+                      subprocess.run(["sudo", "mkdir", "-p", dest_dir], check=True)
+                  proc = subprocess.Popen(["sudo", "tar", "-I", "zstd -d -T0", "-xpf", "-", "-C", dest_dir], stdin=subprocess.PIPE)
+                  for pt in parts:
+                      ppath = os.path.join(target_dir, pt["name"])
+                      with open(ppath, "rb") as f:
+                          while True:
+                              buf = f.read(8 * 1024 * 1024)
+                              if not buf:
+                                  break
+                              proc.stdin.write(buf)
+                      os.remove(ppath)
+                  proc.stdin.close()
+                  if proc.wait() != 0:
+                      raise RuntimeError(f"Extract failed for {hash_key}")
+                  if hash_val:
+                      with open(os.path.join(hash_dir, hash_key), "w") as hf:
+                          hf.write(hash_val)
+
+              if v4.get("core"):
+                  _extract_entry(v4["core"]["parts"], "/", "_core", v4["core"].get("hash", ""))
+              vol_items = list(v4.get("volumes", {}).items())
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                  futs = [ex.submit(_extract_entry, info["parts"], "/var/lib/docker/volumes", f"vol_{safe_vol_id(vn)}", info.get("hash", "")) for vn, info in vol_items]
+                  for f in concurrent.futures.as_completed(futs):
+                      f.result()
+              print(f"[RESTORE-V4] Extracted core + {len(vol_items)} volume(s) in parallel.")
               sys.exit(0)
 
           elif mode == "rotate_history":
@@ -275,7 +479,7 @@ jobs:
                               if ast:
                                   p1_tasks.append((ast["url"], os.path.join(p1_dir, pt["name"])))
                   if p1_tasks:
-                      with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
                           for fut in [ex.submit(download_asset, u, p, token) for u, p in p1_tasks]:
                               fut.result()
                       upload_files_to_tag(base_repo, token, TAG_MAP["prev-2"], glob.glob(os.path.join(p1_dir, f"{PREFIX}*")))
@@ -284,13 +488,118 @@ jobs:
               shutil.rmtree(target_dir, ignore_errors=True)
               print("[ROLLBACK] Archived prev-1 & prev-2 rollback snapshots in background.")
 
-          elif mode == "upload_stream":
-              os.makedirs(target_dir, exist_ok=True)
-              chunk_limit = 1800 * 1024 * 1024
-              rel_cache = {}
-              old_manifest_repos = set()
+          elif mode == "upload_target":
+              target_key = sys.argv[3]
+              target_hash = sys.argv[4]
+              meta_out = sys.argv[5]
+              shard_offset = int(sys.argv[6]) if len(sys.argv) > 6 else 0
+              tprefix = "v4_core.tar.zst." if target_key == "core" else f"v4_vol_{safe_vol_id(target_key[4:])}.tar.zst."
+              uploaded_parts, _ = parallel_upload_stdin(base_repo, token, target_dir, tprefix, start_shard_offset=shard_offset)
+              if not uploaded_parts:
+                  print(f"[ERROR] No data received for {target_key}")
+                  sys.exit(1)
+              with open(meta_out, "w") as mf:
+                  json.dump({"key": target_key, "hash": target_hash, "parts": uploaded_parts}, mf)
+              total = sum(p["size"] for p in uploaded_parts)
+              print(f"[INC-UPLOAD] {target_key}: {len(uploaded_parts)} part(s), {total:,} bytes")
+              sys.exit(0)
+
+          elif mode == "finalize_incremental":
+              active_vols_file = sys.argv[3]
+              with open(active_vols_file, "r") as af:
+                  active_vols = set(line.strip() for line in af if line.strip())
+
               base_rel = get_or_create_release(base_repo, token, TAG_MAP["latest"])
-              rel_cache[base_repo] = base_rel
+              rel_cache = {base_repo: base_rel}
+              old_v4 = {"version": 4, "core": None, "volumes": {}}
+              v4_asset = next((a for a in base_rel.get("assets", []) if a["name"] == "vol_manifest.json"), None)
+              if v4_asset:
+                  try:
+                      omp = os.path.join(target_dir, "_old_v4.json")
+                      download_asset(v4_asset["url"], omp, token)
+                      with open(omp, "r") as f:
+                          old_v4 = json.load(f)
+                      os.remove(omp)
+                  except Exception:
+                      pass
+
+              new_metas = {}
+              for mp in glob.glob(os.path.join(target_dir, "*.meta.json")):
+                  with open(mp, "r") as f:
+                      m = json.load(f)
+                  new_metas[m["key"]] = m
+
+              final_v4 = {"version": 4, "core": old_v4.get("core"), "volumes": {}}
+              if "core" in new_metas:
+                  final_v4["core"] = {"hash": new_metas["core"]["hash"], "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in new_metas["core"]["parts"]]}
+
+              for vn in sorted(active_vols):
+                  k = f"vol:{vn}"
+                  if k in new_metas:
+                      final_v4["volumes"][vn] = {"hash": new_metas[k]["hash"], "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in new_metas[k]["parts"]]}
+                  elif vn in old_v4.get("volumes", {}):
+                      final_v4["volumes"][vn] = old_v4["volumes"][vn]
+
+              if len(final_v4["volumes"]) == 0 and len(old_v4.get("volumes", {})) > 0:
+                  print("[GUARD] Refusing to overwrite existing snapshot with 0 volumes!")
+                  sys.exit(0)
+
+              keep_names = set()
+              if final_v4.get("core"):
+                  for p in final_v4["core"]["parts"]:
+                      keep_names.add((p["repo"], p["name"]))
+              for vn, vinfo in final_v4["volumes"].items():
+                  for p in vinfo["parts"]:
+                      keep_names.add((p["repo"], p["name"]))
+
+              all_repos = set(r for r, _ in keep_names)
+              for m in new_metas.values():
+                  for p in m["parts"]:
+                      all_repos.add(p["repo"])
+              if old_v4.get("core"):
+                  for p in old_v4["core"].get("parts", []):
+                      all_repos.add(p["repo"])
+              for vinfo in old_v4.get("volumes", {}).values():
+                  for p in vinfo.get("parts", []):
+                      all_repos.add(p["repo"])
+
+              new_part_names = set()
+              for m in new_metas.values():
+                  for p in m["parts"]:
+                      new_part_names.add((p["repo"], p["name"]))
+
+              for trepo in all_repos:
+                  if trepo not in rel_cache:
+                      rr = api_req("GET", f"https://api.github.com/repos/{trepo}/releases/tags/{TAG_MAP['latest']}", token)
+                      if rr.returncode != 0:
+                          continue
+                      rel_cache[trepo] = json.loads(rr.stdout)
+                  rel = rel_cache[trepo]
+                  for a in rel.get("assets", []):
+                      aname = a["name"]
+                      if aname.startswith("new_"):
+                          continue
+                      if aname == "vol_manifest.json" or aname == "manifest.json" or aname.startswith(PREFIX) or (trepo, aname) in new_part_names or (trepo, aname) not in keep_names:
+                          api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
+
+              def _rename(p):
+                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"]})
+
+              all_new_parts = [p for m in new_metas.values() for p in m["parts"]]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                  list(ex.map(_rename, all_new_parts))
+
+              mpath = os.path.join(target_dir, "vol_manifest.json")
+              with open(mpath, "w") as mf:
+                  json.dump(final_v4, mf)
+              api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=vol_manifest.json", token, file_path=mpath)
+              os.remove(mpath)
+              print(f"[SYNC-BACKUP] Committed incremental manifest ({len(final_v4['volumes'])} active volumes, {len(new_metas)} updated).")
+              sys.exit(0)
+
+          elif mode == "upload_stream":
+              base_rel = get_or_create_release(base_repo, token, TAG_MAP["latest"])
+              old_manifest_repos = set()
               m_asset = next((a for a in base_rel.get("assets", []) if a["name"] == "manifest.json"), None)
               if m_asset:
                   try:
@@ -303,50 +612,7 @@ jobs:
                   except Exception:
                       pass
 
-              uploaded_parts = []
-              total = 0
-              idx = 0
-              buf_size = 8 * 1024 * 1024
-              while True:
-                  suffix = chr(97 + (idx // 26) % 26) + chr(97 + idx % 26)
-                  if idx >= 676:
-                      suffix = chr(97 + (idx // 676)) + suffix
-                  bname = f"{PREFIX}{suffix}"
-                  chunk_path = os.path.join(target_dir, bname)
-                  written = 0
-                  with open(chunk_path, "wb") as out_f:
-                      while written < chunk_limit:
-                          to_read = min(buf_size, chunk_limit - written)
-                          data = sys.stdin.buffer.read(to_read)
-                          if not data:
-                              break
-                          out_f.write(data)
-                          written += len(data)
-                  if written == 0:
-                      os.remove(chunk_path)
-                      break
-
-                  desired_repo = shard_repo(base_repo, idx // MAX_PARTS_PER_REPO)
-                  actual_repo = ensure_repo(desired_repo, base_repo, token)
-                  if actual_repo not in rel_cache:
-                      rel_cache[actual_repo] = get_or_create_release(actual_repo, token, TAG_MAP["latest"])
-                  rel = rel_cache[actual_repo]
-
-                  for a in rel.get("assets", []):
-                      if a["name"] == f"new_{bname}":
-                          api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
-
-                  up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel['id']}/assets?name=new_{bname}"
-                  up = api_req("POST", up_url, token, file_path=chunk_path)
-                  os.remove(chunk_path)
-                  if up.returncode != 0:
-                      print(f"[ERROR] Upload failed for {bname} to {actual_repo}: {up.stderr.strip()}")
-                      sys.exit(1)
-                  aid = json.loads(up.stdout)["id"]
-                  uploaded_parts.append({"name": bname, "repo": actual_repo, "size": written, "asset_id": aid})
-                  total += written
-                  idx += 1
-
+              uploaded_parts, rel_cache = parallel_upload_stdin(base_repo, token, target_dir, PREFIX)
               if not uploaded_parts:
                   print("[ERROR] No snapshot data received!")
                   sys.exit(1)
@@ -360,24 +626,24 @@ jobs:
                       rel_cache[trepo] = json.loads(rr.stdout)
                   rel = rel_cache[trepo]
                   for a in rel.get("assets", []):
-                      if a["name"].startswith(PREFIX) or a["name"] == "manifest.json":
+                      if not a["name"].startswith("new_"):
                           api_req("DELETE", f"https://api.github.com/repos/{trepo}/releases/assets/{a['id']}", token)
 
-              for p in uploaded_parts:
-                  api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"], "label": p["name"]})
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                  list(ex.map(lambda p: api_req("PATCH", f"https://api.github.com/repos/{p['repo']}/releases/assets/{p['asset_id']}", token, data={"name": p["name"]}), uploaded_parts))
 
-              manifest_path = os.path.join(target_dir, "manifest.json")
               manifest_data = {"version": 3, "parts": [{"name": p["name"], "repo": p["repo"], "size": p["size"]} for p in uploaded_parts]}
+              manifest_path = os.path.join(target_dir, "manifest.json")
               with open(manifest_path, "w") as mf:
                   json.dump(manifest_data, mf)
               api_req("POST", f"https://uploads.github.com/repos/{base_repo}/releases/{rel_cache[base_repo]['id']}/assets?name=manifest.json", token, file_path=manifest_path)
               os.remove(manifest_path)
-
-              print(f"[SYNC-BACKUP] Uploaded {len(uploaded_parts)} part(s) ({total:,} bytes) across {len(repos_used)} private repo(s)!")
+              total = sum(p["size"] for p in uploaded_parts)
+              print(f"[SYNC-BACKUP] Uploaded {len(uploaded_parts)} part(s) ({total:,} bytes) across {len(repos_used)} private repo(s) in parallel!")
           PYEOF
 
           if [ "$FREE_DISK" = "true" ]; then
-            nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules /usr/share/swift && apt-get clean' >/dev/null 2>&1 &
+            nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/edge_driver /usr/local/share/gecko_driver /usr/local/share/chromedriver /usr/local/share/vcpkg /usr/local/share/phantomjs* /usr/local/julia* /usr/local/.ghcup /usr/share/miniconda /opt/az /usr/local/aws-cli /usr/local/aws-sam-cli /usr/local/google-cloud-sdk /usr/share/gradle* /usr/share/apache-maven* /usr/share/ant /usr/share/sbt /usr/share/kotlinc /usr/lib/jvm /usr/lib/firefox /opt/google/chrome /opt/microsoft/msedge /home/runner/.rustup /home/runner/.cargo /usr/local/lib/heroku /var/log/journal/* && apt-get clean' >/dev/null 2>&1 &
           fi
           WAIT_PIDS=()
           (command -v zstd >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq zstd)) &
@@ -388,13 +654,8 @@ jobs:
           WAIT_PIDS+=($!)
 
           if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
-            (
-              sudo rm -rf /tmp/hist_parts && sudo mv /tmp/restore_parts /tmp/hist_parts 2>/dev/null || sudo rm -rf /tmp/restore_parts && mkdir -p /tmp/restore_parts
-              set +e
-              python3 /tmp/gh_release_sync.py download /tmp/restore_parts
-              echo $? > /tmp/restore_parts/dl_rc
-            ) &
-            WAIT_PIDS+=($!)
+            sudo rm -rf /tmp/hist_parts && sudo mv /tmp/restore_parts /tmp/hist_parts 2>/dev/null || sudo rm -rf /tmp/restore_parts && mkdir -p /tmp/restore_parts
+            nohup bash -c 'set +e; python3 /tmp/gh_release_sync.py download /tmp/restore_parts; echo $? > /tmp/restore_parts/dl_rc' >/tmp/restore_parts/dl.log 2>&1 &
           fi
           wait "${WAIT_PIDS[@]}"
           echo "Parallel pre-setup completed in $(($(date +%s) - t0))s."
@@ -403,9 +664,12 @@ jobs:
         env:
           COOLIFY_VER: ${{ inputs.coolify_version }}
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
-          ROOT_DOMAIN: ${{ inputs.domain }}
+          ROOT_DOMAIN: ${{ (inputs.domain != '' && inputs.domain != 'auto') && inputs.domain || secrets.ROOT_DOMAIN || vars.ROOT_DOMAIN || 'auto' }}
           PANEL_SUB: ${{ inputs.panel_subdomain }}
           ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
+          GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
+          GH_REPO: ${{ secrets.BACKUP_REPO }}
+          RESTORE_VER: ${{ inputs.restore_snapshot }}
         run: |
           t0=$(date +%s)
           if [ -z "$CF_TUNNEL_TOKEN" ]; then
@@ -468,12 +732,27 @@ jobs:
           }
           EOF
 
-          if [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null)" = "0" ]; then
-            echo "=== WHOLE-STATE SNAPSHOT FOUND! Fast-Restoring /data/coolify + /var/lib/docker/volumes ==="
+          if [ "$ENABLE_SYNC" = "true" ]; then
+            while [ ! -f /tmp/restore_parts/_fmt ] && [ ! -f /tmp/restore_parts/dl_rc ]; do
+              sleep 0.2
+            done
+          fi
+          RESTORE_READY="false"
+          if [ "$ENABLE_SYNC" = "true" ] && [ -f /tmp/restore_parts/_fmt ]; then
+            RESTORE_READY="true"
+          elif [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null)" = "0" ]; then
+            RESTORE_READY="true"
+          fi
+          if [ "$RESTORE_READY" = "true" ]; then
+            echo "=== SNAPSHOT FOUND! Streaming & Parallel-Restoring /data/coolify + /var/lib/docker/volumes ==="
             sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
 
             sudo rm -rf /var/lib/docker/volumes /data/coolify
-            cat /tmp/restore_parts/coolify-state.tar.zst.* | sudo tar -I "zstd -d" -xpf - -C /
+            if [ "$(cat /tmp/restore_parts/_fmt 2>/dev/null)" = "v4" ]; then
+              python3 /tmp/gh_release_sync.py restore_v4 /tmp/restore_parts
+            else
+              python3 /tmp/gh_release_sync.py feed_stream /tmp/restore_parts | sudo tar -I "zstd -d -T0" -xpf - -C /
+            fi
             sudo rm -rf /tmp/restore_parts
             sudo chmod 700 /root/.ssh 2>/dev/null || true
             sudo chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
@@ -518,11 +797,11 @@ jobs:
               CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
               CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
               CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
-              for _ in $(seq 1 20); do
+              for _ in $(seq 1 60); do
                 sudo docker exec coolify-db pg_isready -U "${CDB_USER:-coolify}" >/dev/null 2>&1 && break
                 sleep 0.5
               done
-              timeout 30 sudo docker exec -e PGPASSWORD="$CDB_PASS" -e PGOPTIONS="-c lock_timeout=5000" -i coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" < /data/coolify/_live_dumps/coolify-db.sql >/dev/null 2>&1 || true
+              sudo cat /data/coolify/_live_dumps/coolify-db.sql | timeout 45 sudo docker exec -e PGPASSWORD="$CDB_PASS" -e PGOPTIONS="-c lock_timeout=5000" -i coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" >/dev/null 2>&1 || true
               sudo rm -f /data/coolify/_live_dumps/coolify-db.sql
             fi
 
@@ -619,7 +898,7 @@ jobs:
       - name: Run Auto-Router, WordPress Patcher & Realtime Whole-State Sync
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
-          ROOT_DOMAIN: ${{ inputs.domain }}
+          ROOT_DOMAIN: ${{ (inputs.domain != '' && inputs.domain != 'auto') && inputs.domain || secrets.ROOT_DOMAIN || vars.ROOT_DOMAIN || 'auto' }}
           PANEL_SUB: ${{ inputs.panel_subdomain }}
           DURATION_INPUT: ${{ inputs.duration_minutes }}
           ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
@@ -637,6 +916,44 @@ jobs:
           IN_DOM: ${{ inputs.domain }}
           IN_SUB: ${{ inputs.panel_subdomain }}
         run: |
+          if [ -z "$ROOT_DOMAIN" ] || [ "$ROOT_DOMAIN" = "auto" ]; then
+            echo "[AUTO-DOMAIN] Detecting domain from Cloudflare Tunnel..."
+            cat << 'DOMEOF' > /tmp/cf_router/detect_dom.py
+          import re, sys, time
+          panel_sub = sys.argv[1]
+          for _ in range(40):
+              try:
+                  txt = open("/tmp/cf_router/cloudflared.log", "r", errors="ignore").read()
+                  hosts = re.findall(r'\\?"hostname\\?"\s*:\s*\\?"([^"\\]+)', txt)
+                  for h in hosts:
+                      if h.startswith("*."):
+                          print(h[2:])
+                          sys.exit(0)
+                  for h in hosts:
+                      if h.startswith(panel_sub + "."):
+                          print(h[len(panel_sub) + 1:])
+                          sys.exit(0)
+                  for h in hosts:
+                      parts = h.split(".")
+                      if len(parts) >= 3:
+                          print(".".join(parts[1:]))
+                          sys.exit(0)
+              except FileNotFoundError:
+                  pass
+              time.sleep(0.5)
+          DOMEOF
+            DETECTED_DOM=$(python3 /tmp/cf_router/detect_dom.py "$PANEL_SUB" || true)
+            if [ -n "$DETECTED_DOM" ]; then
+              ROOT_DOMAIN="$DETECTED_DOM"
+              echo "[AUTO-DOMAIN] Detected root domain: $ROOT_DOMAIN"
+            else
+              echo "[WARN] Could not auto-detect domain from tunnel log; set ROOT_DOMAIN secret or domain input."
+            fi
+          fi
+          if grep -q "\.auto;" /tmp/cf_router/nginx.conf 2>/dev/null && [ "$ROOT_DOMAIN" != "auto" ]; then
+            sed -i "s/${PANEL_SUB}\.auto;/${PANEL_SUB}.${ROOT_DOMAIN};/g" /tmp/cf_router/nginx.conf
+            sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1 || true
+          fi
           PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
           echo "=========================================================="
           echo " COOLIFY PANEL : ${PANEL_URL}"
@@ -728,6 +1045,10 @@ jobs:
                 return 0
               fi
             fi
+            if ! sudo docker ps -q 2>/dev/null | grep -q .; then
+              echo "[SYNC-BACKUP:${why}] No running containers — skipping backup to protect existing snapshot."
+              return 0
+            fi
             local t0
             t0=$(date +%s)
             echo "[SYNC-BACKUP:${why}] Snapshotting /data/coolify + /var/lib/docker/volumes..."
@@ -744,17 +1065,21 @@ jobs:
 
             for cid in $(sudo docker ps -q 2>/dev/null); do
               cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
-              case "$cname" in
-                ""|coolify|coolify-db|coolify-redis|coolify-realtime|coolify-proxy|coolify-sentinel|cf-auto-proxy) continue ;;
+                            case "$cname" in
+                ""|dokploy*|coolify*|cf-auto-proxy) continue ;;
+              esac
+              case "$(echo "$cname" | tr '[:upper:]' '[:lower:]')" in
+                *postgres*|*mysql*|*mariadb*|*mongo*|*redis*|*-db*|*_db*) ;;
+                *) continue ;;
               esac
               (
-                if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1'; then
+                if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
                   root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
                   [ -n "$root_pw" ] && sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
-                elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1'; then
+                elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
                   sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
-                elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
+                elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
                   sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                 fi
 
@@ -774,29 +1099,74 @@ jobs:
             fi
 
             sync
-            sudo rm -rf /tmp/bk_parts && mkdir -p /tmp/bk_parts
-            PATHS="/var/lib/docker/volumes /data/coolify"
-            sudo test -f /root/.ssh/authorized_keys && PATHS="$PATHS /root/.ssh/authorized_keys"
+            sudo rm -rf /tmp/bk_parts /tmp/bk_state && mkdir -p /tmp/bk_parts /tmp/bk_state /tmp/cf_router/vol_hashes
+            CORE_PATHS="/data/coolify"
+            sudo test -f /root/.ssh/authorized_keys && CORE_PATHS="$CORE_PATHS /root/.ssh/authorized_keys"
             for hk in /etc/ssh/ssh_host_*; do
-              sudo test -f "$hk" && PATHS="$PATHS $hk"
+              sudo test -f "$hk" && CORE_PATHS="$CORE_PATHS $hk"
+            done
+            local core_hash
+            core_hash=$(sudo find $CORE_PATHS -not -path '/data/coolify/backups/*' -not -name '*.log' -printf '%p:%s:%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+            local prev_core_hash=""
+            [ -f /tmp/cf_router/vol_hashes/_core ] && prev_core_hash=$(cat /tmp/cf_router/vol_hashes/_core 2>/dev/null || true)
+
+            local changed_count=0
+            local shard_off=0
+            if [ "$core_hash" != "$prev_core_hash" ] || [ "$why" = "shutdown" ]; then
+              sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+                --exclude='*.log' --exclude='*.log.*' --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='/data/coolify/backups/*' \
+                -cpf - $CORE_PATHS 2>/dev/null | python3 /tmp/gh_release_sync.py upload_target /tmp/bk_parts core "$core_hash" /tmp/bk_state/core.meta.json "$shard_off"
+              if [ "${PIPESTATUS[1]:-$?}" != "0" ]; then
+                /tmp/notify.sh "[ERROR] Core backup failed (${why}) on ${PANEL_URL:-server}" &
+                rm -rf /tmp/bk_parts /tmp/bk_state
+                return 1
+              fi
+              echo "$core_hash" > /tmp/cf_router/vol_hashes/_core
+              changed_count=$((changed_count + 1))
+              shard_off=$((shard_off + 2))
+            fi
+
+            : > /tmp/bk_state/active_vols.txt
+            for vname in $(sudo find /var/lib/docker/volumes -maxdepth 1 -mindepth 1 -type d -printf '%f\n' 2>/dev/null); do
+              local vdir="/var/lib/docker/volumes/${vname}"
+              echo "$vname" >> /tmp/bk_state/active_vols.txt
+              local vid
+              vid=$(printf '%s' "$vname" | md5sum | awk '{print substr($1,1,12)}')
+              local vhash
+              vhash=$(sudo find "$vdir" -not -path '*/pg_wal/*' -not -path '*/pg_stat*' -not -name '*.log' -printf '%p:%s:%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+              local prev_vh=""
+              [ -f "/tmp/cf_router/vol_hashes/vol_${vid}" ] && prev_vh=$(cat "/tmp/cf_router/vol_hashes/vol_${vid}" 2>/dev/null || true)
+              if [ "$vhash" != "$prev_vh" ]; then
+                sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+                  --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
+                  --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
+                  -C /var/lib/docker/volumes -cpf - "./$vname" 2>/dev/null | python3 /tmp/gh_release_sync.py upload_target /tmp/bk_parts "vol:${vname}" "$vhash" "/tmp/bk_state/vol_${vid}.meta.json" "$shard_off"
+                if [ "${PIPESTATUS[1]:-$?}" != "0" ]; then
+                  /tmp/notify.sh "[ERROR] Volume backup failed (${vname}) on ${PANEL_URL:-server}" &
+                  rm -rf /tmp/bk_parts /tmp/bk_state
+                  return 1
+                fi
+                echo "$vhash" > "/tmp/cf_router/vol_hashes/vol_${vid}"
+                changed_count=$((changed_count + 1))
+                shard_off=$((shard_off + 2))
+              fi
             done
 
-            sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
-              --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
-              --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
-              --exclude='/data/coolify/backups/*' \
-              -cpf - $PATHS 2>/dev/null | python3 /tmp/gh_release_sync.py upload_stream /tmp/bk_parts
-            if [ "${PIPESTATUS[1]:-$?}" != "0" ]; then
-              /tmp/notify.sh "[ERROR] Backup upload failed (${why}) on ${PANEL_URL:-server}" &
-              rm -rf /tmp/bk_parts
-              return 1
+            if [ "$changed_count" -gt 0 ]; then
+              if ! python3 /tmp/gh_release_sync.py finalize_incremental /tmp/bk_state /tmp/bk_state/active_vols.txt; then
+                /tmp/notify.sh "[ERROR] Incremental manifest commit failed (${why}) on ${PANEL_URL:-server}" &
+                rm -rf /tmp/bk_parts /tmp/bk_state
+                return 1
+              fi
+            else
+              echo "[SYNC-BACKUP:${why}] All volumes unchanged — 0 bytes uploaded."
             fi
             get_data_hash > /tmp/cf_router/last_data_hash 2>/dev/null || true
-            rm -rf /tmp/bk_parts
+            rm -rf /tmp/bk_parts /tmp/bk_state
             date +%s > /tmp/cf_router/last_bk_ts
             local t1
             t1=$(date +%s)
-            echo "[SYNC-BACKUP:${why}] Done in $((t1 - t0))s."
+            echo "[SYNC-BACKUP:${why}] Incremental snapshot (${changed_count} changed target(s)) done in $((t1 - t0))s."
           }
 
           do_snapshot "$REASON"
@@ -963,8 +1333,8 @@ jobs:
           }
 
           auto_patch_wordpress() {
-            for cid in $(sudo docker ps -q 2>/dev/null); do
-              if ! sudo docker exec "$cid" test -f /var/www/html/wp-config.php 2>/dev/null; then
+            for cid in $(sudo docker ps --format '{{.ID}} {{.Image}} {{.Names}}' 2>/dev/null | awk 'tolower($2 $3) ~ /(wordpress|wp[-_])/ {print $1}'); do
+              if ! sudo docker exec "$cid" test -f /var/www/html/wp-config.php >/dev/null 2>&1; then
                 continue
               fi
 
@@ -1042,7 +1412,7 @@ jobs:
             (
               sudo docker events --filter 'type=container' --filter 'type=volume' --format '{{.Type}}|{{.Action}}|{{.Actor.Attributes.name}}' 2>/dev/null | while IFS='|' read -r etype eact ename; do
                 case "$eact" in
-                  create|start|destroy|die|remove)
+                  create|destroy|remove)
                     [[ "$ename" == "cf-auto-proxy" ]] && continue
                     date +%s > /tmp/cf_router/rt_pending
                     echo "[REALTIME-WATCH] Detected ${etype}:${eact} (${ename:-unnamed})"
@@ -1087,6 +1457,7 @@ jobs:
               done
               for cname in $(sudo docker ps --filter "health=unhealthy" --format '{{.Names}}' 2>/dev/null); do
                 [ -z "$cname" ] && continue
+                case "$cname" in *supabase*|*postgres*|*mysql*|*mariadb*|*mongo*|*redis*) continue ;; esac
                 echo "[SELF-HEAL] Restarting unhealthy container: $cname"
                 sudo docker restart "$cname" >/dev/null 2>&1 || true
                 /tmp/notify.sh "[SELF-HEAL] Restarted unhealthy container: ${cname}" &
@@ -1162,7 +1533,7 @@ jobs:
             echo "[24/7-RENEW] Rolling overlap already synced & handed off — exiting cleanly."
             exit 0
           fi
-          if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
+          if [ "$JOB_STATUS" != "failure" ] && [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
             /tmp/run_backup.sh "shutdown" || true
           fi
           if [ "$AUTO_RENEW" = "true" ] && [ "$JOB_STATUS" != "cancelled" ]; then
