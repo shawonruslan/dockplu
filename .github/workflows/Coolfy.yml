@@ -688,7 +688,7 @@ jobs:
             }
             server {
               listen 127.0.0.1:8800;
-              server_name ${PANEL_SUB}.${ROOT_DOMAIN};
+              server_name ${PANEL_SUB}.*;
               client_max_body_size 512M;
               location /app/ {
                 proxy_pass http://127.0.0.1:6001;
