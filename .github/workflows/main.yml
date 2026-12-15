@@ -736,6 +736,22 @@ jobs:
               curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
             fi
 
+            # Sync newly generated Swarm postgres secret with restored dokploy-postgres volume
+            for _ in $(seq 1 30); do
+              PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+              [ -n "$PG_CID" ] && sudo docker exec "$PG_CID" pg_isready -U dokploy >/dev/null 2>&1 && break
+              sleep 1
+            done
+            if [ -n "${PG_CID:-}" ]; then
+              sudo docker exec "$PG_CID" sh -c '
+                PW=$(cat /run/secrets/*postgres* 2>/dev/null | head -n1)
+                if [ -n "$PW" ]; then
+                  psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '''$PW''';" >/dev/null 2>&1 ||                   psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '''$PW''';" >/dev/null 2>&1 || true
+                fi
+              ' || true
+              sudo docker service update --force dokploy >/dev/null 2>&1 || true
+            fi
+
             if sudo test -d /etc/dokploy/compose; then
               for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
                 cdir=$(dirname "$cfile")
@@ -1267,7 +1283,11 @@ jobs:
           NEXT_HEAL_EPOCH=$((START_EPOCH + 30))
           NEXT_5M_EPOCH=$((START_EPOCH + 300))
 
-          echo "Watchdog active for ${DURATION} minutes (Realtime Full-Engine Sync + 5m Safety Sync)..."
+          echo "Watchdog active for ${DURATION} minutes (4-Layer Self-Heal + Realtime Sync)..."
+          echo "=========================================================="
+          echo " DOKPLOY PANEL : ${PANEL_URL}"
+          echo " AUTO-ROUTER   : https://<app>.${ROOT_DOMAIN}"
+          echo "=========================================================="
           while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
             sleep 3
             NOW_EPOCH=$(date +%s)
@@ -1284,6 +1304,35 @@ jobs:
 
             if [ "$NOW_EPOCH" -ge "$NEXT_HEAL_EPOCH" ]; then
               NEXT_HEAL_EPOCH=$((NOW_EPOCH + 30))
+
+              # Layer 1: Ensure cf-auto-proxy & dokploy-traefik are alive
+              if ! sudo docker ps -q --filter "name=^/cf-auto-proxy$" | grep -q .; then
+                echo "[SELF-HEAL] cf-auto-proxy down — recreating..."
+                sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+                sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro nginx:alpine >/dev/null 2>&1 || true
+              fi
+              if ! sudo docker ps -q --filter "name=^/dokploy-traefik$" | grep -q .; then
+                echo "[SELF-HEAL] dokploy-traefik down — restarting..."
+                sudo docker restart dokploy-traefik >/dev/null 2>&1 || sudo docker start dokploy-traefik >/dev/null 2>&1 || true
+              fi
+
+              # Layer 2: Dokploy Panel (port 3000) HTTP healthcheck + auto-recover
+              if [ "$ELAPSED" -ge 90 ] && ! curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:3000; then
+                last_p_heal=$(cat /tmp/cf_router/last_panel_heal 2>/dev/null || echo 0)
+                if [ $((NOW_EPOCH - last_p_heal)) -ge 90 ]; then
+                  echo "$NOW_EPOCH" > /tmp/cf_router/last_panel_heal
+                  echo "[SELF-HEAL] Dokploy panel (3000) not responding — force-restarting dokploy service..."
+                  sudo docker service update --force dokploy >/dev/null 2>&1 || sudo docker restart dokploy >/dev/null 2>&1 || true
+                  /tmp/notify.sh "[SELF-HEAL] Dokploy panel (3000) down — restarting service on ${PANEL_URL}" &
+                fi
+              fi
+
+              # Layer 3: Swarm services with 0 replicas + crashed/unhealthy containers
+              for sname in $(sudo docker service ls --format '{{.Name}} {{.Replicas}}' 2>/dev/null | awk '$2 ~ /^0\// {print $1}'); do
+                [ -z "$sname" ] && continue
+                echo "[SELF-HEAL] Swarm service '$sname' at 0 replicas — forcing update..."
+                sudo docker service update --force "$sname" >/dev/null 2>&1 || true
+              done
               for cname in $(sudo docker ps -a --filter "status=exited" --filter "status=dead" --format '{{.Names}}|{{.Status}}' 2>/dev/null | grep -vE 'Exited \(0\)' | cut -d'|' -f1); do
                 [ -z "$cname" ] && continue
                 echo "[SELF-HEAL] Restarting crashed container: $cname"
@@ -1297,6 +1346,33 @@ jobs:
                 sudo docker restart "$cname" >/dev/null 2>&1 || true
                 /tmp/notify.sh "[SELF-HEAL] Restarted unhealthy container: ${cname}" &
               done
+
+              # Layer 4: Live HTTP probe for every deployed app (restart compose stack if down twice in a row)
+              if [ "$ELAPSED" -ge 90 ] && [ -s /tmp/cf_router/app_map.txt ]; then
+                while IFS=$'\t' read -r orig pub; do
+                  [ -z "$orig" ] && continue
+                  hcode=$(curl -sS --connect-timeout 2 --max-time 4 -o /dev/null -w '%{http_code}' -H "Host: ${orig}" http://127.0.0.1:80 2>/dev/null || echo "000")
+                  fcount_file="/tmp/cf_router/app_fail_${pub}"
+                  if [ "$hcode" = "000" ] || [ "$hcode" = "502" ] || [ "$hcode" = "503" ] || [ "$hcode" = "504" ]; then
+                    fc=$(($(cat "$fcount_file" 2>/dev/null || echo 0) + 1))
+                    echo "$fc" > "$fcount_file"
+                    if [ "$fc" -ge 2 ]; then
+                      echo "0" > "$fcount_file"
+                      echo "[SELF-HEAL] App https://${pub} returned HTTP ${hcode} — bringing compose stacks up..."
+                      if sudo test -d /etc/dokploy/compose; then
+                        for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
+                          cdir=$(dirname "$cfile")
+                          pname=$(basename "$(dirname "$cdir")")
+                          sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$pname" >/dev/null 2>&1 || true
+                        done
+                      fi
+                      /tmp/notify.sh "[SELF-HEAL] App https://${pub} was down (${hcode}) — auto-restarted" &
+                    fi
+                  else
+                    rm -f "$fcount_file"
+                  fi
+                done < /tmp/cf_router/app_map.txt
+              fi
             fi
 
             if [ "$AUTO_RENEW" = "true" ] && [ "$TOTAL_SECONDS" -ge 300 ] && [ "$ELAPSED" -ge $((TOTAL_SECONDS - 180)) ] && [ ! -f /tmp/cf_router/renew_dispatched ]; then
