@@ -718,16 +718,36 @@ jobs:
             RESTORE_READY="true"
           fi
           if [ "$RESTORE_READY" = "true" ]; then
-            echo "=== SNAPSHOT FOUND! Streaming & Parallel-Restoring /var/lib/docker/volumes + /etc/dokploy ==="
-            sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
-            sudo rm -rf /var/lib/docker/volumes /etc/dokploy
-            if [ "$(cat /tmp/restore_parts/_fmt 2>/dev/null)" = "v4" ]; then
-              python3 /tmp/gh_release_sync.py restore_v4 /tmp/restore_parts
+            # Pre-wipe guard: ensure snapshot directory actually holds non-empty payload files
+            SNAP_FILES=$(find /tmp/restore_parts -type f ! -name '_fmt' ! -name 'dl_rc' ! -name 'dl.log' -size +0c 2>/dev/null | wc -l)
+            if [ "${SNAP_FILES:-0}" -eq 0 ]; then
+              echo "[ERROR] Snapshot payload is empty or missing — skipping restore to keep existing local data intact."
+              sudo rm -rf /tmp/restore_parts
+              RESTORE_READY="false"
             else
-              python3 /tmp/gh_release_sync.py feed_stream /tmp/restore_parts | sudo tar -I "zstd -d -T0" -xpf - -C /
+              echo "=== SNAPSHOT VERIFIED (${SNAP_FILES} payload file(s))! Restoring with rollback guard ==="
+              sudo systemctl stop docker docker.socket containerd >/dev/null 2>&1 || true
+              sudo rm -rf /var/lib/docker/volumes.pre_restore_bak /etc/dokploy.pre_restore_bak
+              [ -d /var/lib/docker/volumes ] && sudo mv /var/lib/docker/volumes /var/lib/docker/volumes.pre_restore_bak || true
+              [ -d /etc/dokploy ] && sudo mv /etc/dokploy /etc/dokploy.pre_restore_bak || true
+              sudo mkdir -p /var/lib/docker/volumes /etc/dokploy
+              RESTORE_OK="true"
+              if [ "$(cat /tmp/restore_parts/_fmt 2>/dev/null)" = "v4" ]; then
+                python3 /tmp/gh_release_sync.py restore_v4 /tmp/restore_parts || RESTORE_OK="false"
+              else
+                python3 /tmp/gh_release_sync.py feed_stream /tmp/restore_parts | sudo tar -I "zstd -d -T0" -xpf - -C / || RESTORE_OK="false"
+              fi
+              if [ "$RESTORE_OK" != "true" ] || ! sudo test -d /etc/dokploy || [ -z "$(sudo ls -A /etc/dokploy 2>/dev/null)" ]; then
+                echo "[ERROR] Snapshot restore failed or /etc/dokploy is empty — rolling back previous local data!"
+                sudo rm -rf /var/lib/docker/volumes /etc/dokploy
+                [ -d /var/lib/docker/volumes.pre_restore_bak ] && sudo mv /var/lib/docker/volumes.pre_restore_bak /var/lib/docker/volumes || true
+                [ -d /etc/dokploy.pre_restore_bak ] && sudo mv /etc/dokploy.pre_restore_bak /etc/dokploy || true
+              else
+                sudo rm -rf /var/lib/docker/volumes.pre_restore_bak /etc/dokploy.pre_restore_bak
+              fi
+              sudo rm -rf /tmp/restore_parts
+              sudo systemctl start containerd docker
             fi
-            sudo rm -rf /tmp/restore_parts
-            sudo systemctl start containerd docker
 
             # Re-init Swarm for new runner IP while preserving all images, containers & volumes!
             if [ "$DOKPLOY_VER" = "latest" ] || [ "$DOKPLOY_VER" = "canary" ]; then
@@ -736,27 +756,19 @@ jobs:
               curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
             fi
 
-            # Sync newly generated Swarm postgres secret with restored dokploy-postgres volume
-            for _ in $(seq 1 30); do
-              PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
-              [ -n "$PG_CID" ] && sudo docker exec "$PG_CID" pg_isready -U dokploy >/dev/null 2>&1 && break
-              sleep 1
-            done
-            if [ -n "${PG_CID:-}" ]; then
-              sudo docker exec "$PG_CID" sh -c '
-                PW=$(cat /run/secrets/*postgres* 2>/dev/null | head -n1)
-                if [ -n "$PW" ]; then
-                  psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '''$PW''';" >/dev/null 2>&1 ||                   psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '''$PW''';" >/dev/null 2>&1 || true
-                fi
-              ' || true
-              sudo docker service update --force dokploy >/dev/null 2>&1 || true
-            fi
-
             if sudo test -d /etc/dokploy/compose; then
               for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
                 cdir=$(dirname "$cfile")
                 proj_name=$(basename "$(dirname "$cdir")")
-                (sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$proj_name" >/dev/null 2>&1 || true) &
+                (
+                  clog="/tmp/compose_restore_${proj_name}.log"
+                  if ! sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$proj_name" >"$clog" 2>&1; then
+                    echo "[WARN] Compose stack '${proj_name}' failed to start on restore! Check .env / compose config:"
+                    tail -n 12 "$clog" 2>/dev/null || true
+                  else
+                    echo "[OK] Compose stack '${proj_name}' started."
+                  fi
+                ) &
               done
               wait
             fi
@@ -775,7 +787,56 @@ jobs:
                   timeout 30 sudo docker exec -e PGOPTIONS="-c lock_timeout=5000" -i "$cid" psql -U "${pg_user:-postgres}" -d postgres < "$dump" >/dev/null 2>&1 || true
                 fi
               done
+              for mdump in $(sudo find /etc/dokploy/_live_dumps -maxdepth 1 -name '*.mongo.archive' -size +0c 2>/dev/null); do
+                cname=$(basename "$mdump" .mongo.archive)
+                cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && continue
+                if sudo docker exec "$cid" sh -c 'command -v mongorestore >/dev/null 2>&1'; then
+                  m_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_USERNAME=' | head -n1 | cut -d= -f2- || true)
+                  m_pass=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$m_user" ] && [ -n "$m_pass" ]; then
+                    timeout 60 sudo docker exec -i "$cid" mongorestore -u "$m_user" -p "$m_pass" --authenticationDatabase admin --archive --drop < "$mdump" >/dev/null 2>&1 || echo "[WARN] mongorestore failed for ${cname}"
+                  else
+                    timeout 60 sudo docker exec -i "$cid" mongorestore --archive --drop < "$mdump" >/dev/null 2>&1 || echo "[WARN] mongorestore failed for ${cname}"
+                  fi
+                fi
+              done
               sudo rm -rf /etc/dokploy/_live_dumps
+            fi
+            # Sync newly generated Swarm postgres secret with restored dokploy-postgres volume (AFTER live_dumps)
+            PG_CID=""
+            for _ in $(seq 1 30); do
+              PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+              [ -n "$PG_CID" ] && sudo docker exec "$PG_CID" pg_isready -U dokploy >/dev/null 2>&1 && break
+              sleep 1
+            done
+            if [ -n "${PG_CID:-}" ]; then
+              sudo docker exec "$PG_CID" sh -c 'PW=$(tr -d "\r\n" < "$(ls /run/secrets/*postgres* 2>/dev/null | head -n1)"); [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
+              ENV_ARGS=()
+              SECRET_UPDATED=0
+              if sudo test -s /etc/dokploy/_dokploy_auth_secret.env; then
+                echo "[RESTORE] Found /etc/dokploy/_dokploy_auth_secret.env — restoring Dokploy encryption secrets..."
+                while IFS='=' read -r k v; do
+                  case "$k" in
+                    BETTER_AUTH_SECRET|ENCRYPTION_KEY)
+                      if [ -n "$v" ]; then
+                        ENV_ARGS+=(--env-add "${k}=${v}")
+                        [ "$k" = "BETTER_AUTH_SECRET" ] && ENV_ARGS+=(--env-rm "BETTER_AUTH_SECRET_FILE")
+                        [ "$k" = "ENCRYPTION_KEY" ] && ENV_ARGS+=(--env-rm "ENCRYPTION_KEY_FILE")
+                        SECRET_UPDATED=1
+                      fi
+                      ;;
+                  esac
+                done < <(sudo cat /etc/dokploy/_dokploy_auth_secret.env)
+              else
+                echo "[RESTORE][WARN] /etc/dokploy/_dokploy_auth_secret.env not found in snapshot — fresh secret will be used."
+              fi
+              if sudo docker service update --force "${ENV_ARGS[@]}" dokploy >/tmp/dokploy_secret_restore.log 2>&1; then
+                [ "$SECRET_UPDATED" -eq 1 ] && echo "[RESTORE] Dokploy auth secret restored and service updated successfully."
+              else
+                echo "[RESTORE][WARN] docker service update failed:"
+                tail -n 8 /tmp/dokploy_secret_restore.log || true
+              fi
             fi
             echo "=== FULL-ENGINE RESTORE COMPLETE in $(($(date +%s) - t0))s! ==="
           else
@@ -972,12 +1033,54 @@ jobs:
                 elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
                   sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                elif sudo docker exec "$cid" sh -c 'command -v mongodump >/dev/null 2>&1' 2>/dev/null; then
+                  m_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_USERNAME=' | head -n1 | cut -d= -f2- || true)
+                  m_pass=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                  if [ -n "$m_user" ] && [ -n "$m_pass" ]; then
+                    sudo docker exec "$cid" mongodump -u "$m_user" -p "$m_pass" --authenticationDatabase admin --archive 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.mongo.archive" >/dev/null || true
+                  else
+                    sudo docker exec "$cid" mongodump --archive 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.mongo.archive" >/dev/null || true
+                  fi
                 elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
                   sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                 fi
               ) &
             done
             wait
+
+            # Persist Dokploy encryption secrets (both direct ENV vars AND v0.29.3+ Docker Swarm secret files!)
+            DK_CID=$(sudo docker ps -q --filter "label=com.docker.swarm.service.name=dokploy" | head -n1 || true)
+            [ -z "${DK_CID:-}" ] && DK_CID=$(sudo docker ps -q --filter "name=^/dokploy\." | head -n1 || true)
+            if [ -n "${DK_CID:-}" ]; then
+              DK_TMP_ENV=$(mktemp)
+              DK_ALL_ENV=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$DK_CID" 2>/dev/null || true)
+              # 1) Direct env vars
+              for sk in BETTER_AUTH_SECRET ENCRYPTION_KEY; do
+                val=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}=//p" | head -n1)
+                if [ -n "$val" ]; then
+                  printf '%s=%s\n' "$sk" "$val" >> "$DK_TMP_ENV"
+                fi
+              done
+              # 2) Docker Swarm *_FILE secrets (e.g. BETTER_AUTH_SECRET_FILE=/run/secrets/dokploy-auth-secret)
+              for sk in BETTER_AUTH_SECRET ENCRYPTION_KEY; do
+                if ! grep -q "^${sk}=" "$DK_TMP_ENV" 2>/dev/null; then
+                  fpath=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}_FILE=//p" | head -n1)
+                  [ -z "$fpath" ] && [ "$sk" = "BETTER_AUTH_SECRET" ] && fpath="/run/secrets/dokploy-auth-secret"
+                  if [ -n "$fpath" ]; then
+                    fval=$(sudo docker exec "$DK_CID" sh -c "test -r '$fpath' && tr -d '\r\n' < '$fpath'" 2>/dev/null || true)
+                    if [ -n "$fval" ]; then
+                      printf '%s=%s\n' "$sk" "$fval" >> "$DK_TMP_ENV"
+                    fi
+                  fi
+                fi
+              done
+              if [ -s "$DK_TMP_ENV" ]; then
+                sudo cp "$DK_TMP_ENV" /etc/dokploy/_dokploy_auth_secret.env
+                sudo chmod 600 /etc/dokploy/_dokploy_auth_secret.env 2>/dev/null || true
+                echo "[SYNC-BACKUP] Saved Dokploy auth secret key(s): $(cut -d= -f1 "$DK_TMP_ENV" | tr '\n' ' ')"
+              fi
+              rm -f "$DK_TMP_ENV"
+            fi
 
             if [ "$why" = "shutdown" ]; then
               sudo docker stop $(sudo docker ps -q) >/dev/null 2>&1 || true
@@ -1316,14 +1419,32 @@ jobs:
                 sudo docker restart dokploy-traefik >/dev/null 2>&1 || sudo docker start dokploy-traefik >/dev/null 2>&1 || true
               fi
 
-              # Layer 2: Dokploy Panel (port 3000) HTTP healthcheck + auto-recover
+              # Layer 2: Dokploy Panel (port 3000) HTTP healthcheck + auto-recover (with postgres secret sync)
               if [ "$ELAPSED" -ge 90 ] && ! curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:3000; then
                 last_p_heal=$(cat /tmp/cf_router/last_panel_heal 2>/dev/null || echo 0)
                 if [ $((NOW_EPOCH - last_p_heal)) -ge 90 ]; then
                   echo "$NOW_EPOCH" > /tmp/cf_router/last_panel_heal
-                  echo "[SELF-HEAL] Dokploy panel (3000) not responding — force-restarting dokploy service..."
-                  sudo docker service update --force dokploy >/dev/null 2>&1 || sudo docker restart dokploy >/dev/null 2>&1 || true
-                  /tmp/notify.sh "[SELF-HEAL] Dokploy panel (3000) down — restarting service on ${PANEL_URL}" &
+                  echo "[SELF-HEAL] Dokploy panel (3000) not responding — syncing postgres secret & restarting dokploy..."
+                  PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+                  if [ -n "$PG_CID" ]; then
+                    sudo docker exec "$PG_CID" sh -c 'PW=$(tr -d "\r\n" < "$(ls /run/secrets/*postgres* 2>/dev/null | head -n1)"); [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
+                  fi
+                  HEAL_ENV=()
+                  if sudo test -s /etc/dokploy/_dokploy_auth_secret.env; then
+                    while IFS='=' read -r k v; do
+                      case "$k" in
+                        BETTER_AUTH_SECRET|ENCRYPTION_KEY)
+                          if [ -n "$v" ]; then
+                            HEAL_ENV+=(--env-add "${k}=${v}")
+                            [ "$k" = "BETTER_AUTH_SECRET" ] && HEAL_ENV+=(--env-rm "BETTER_AUTH_SECRET_FILE")
+                            [ "$k" = "ENCRYPTION_KEY" ] && HEAL_ENV+=(--env-rm "ENCRYPTION_KEY_FILE")
+                          fi
+                          ;;
+                      esac
+                    done < <(sudo cat /etc/dokploy/_dokploy_auth_secret.env)
+                  fi
+                  sudo docker service update --force "${HEAL_ENV[@]}" dokploy >/dev/null 2>&1 || sudo docker restart dokploy >/dev/null 2>&1 || true
+                  /tmp/notify.sh "[SELF-HEAL] Dokploy panel (3000) down — synced DB & restarted service on ${PANEL_URL}" &
                 fi
               fi
 
