@@ -1,4 +1,4 @@
-name: Self-Hosted Dokploy (Full-Engine Snapshot + Cloudflare Auto-Router + Realtime Sync)
+name: Dokploy
 
 on:
   workflow_dispatch:
