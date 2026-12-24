@@ -1,5 +1,4 @@
-name: Self-Hosted Coolify (Fast Whole-State Snapshot + Cloudflare Auto-Router + Realtime Sync)
-
+name: Coolify
 on:
   workflow_dispatch:
     inputs:
