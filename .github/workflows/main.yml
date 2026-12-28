@@ -91,14 +91,6 @@ jobs:
           echo "Detected ADVERTISE_ADDR=$ADVERTISE_ADDR"
           echo "ADVERTISE_ADDR=$ADVERTISE_ADDR" >> "$GITHUB_ENV"
 
-          for port in 80 443 3000; do
-            if sudo ss -tulpn | grep -q ":${port} "; then
-              echo "Port ${port} is currently in use:"
-              sudo ss -tulpn | grep ":${port} "
-              exit 1
-            fi
-          done
-
           cat << 'PYEOF' > /tmp/gh_release_sync.py
           import concurrent.futures, glob, hashlib, json, os, shutil, subprocess, sys, threading, time
 
@@ -1558,6 +1550,19 @@ jobs:
                       elif self.state == "committed" and now - self.commit_t > COMMIT_MAX:
                           self.ack()
 
+              def watch_new(self):
+                  """If the new run died before it could say so, stop waiting for it and let the watchdog start another one."""
+                  while not os.path.exists(f"{CTL}/p2p_dispatched"):
+                      time.sleep(2)
+                  time.sleep(45)
+                  gone = 0
+                  while self.state == "serving":
+                      o = others()
+                      gone = gone + 1 if o is not None and not o[1] else 0
+                      if gone >= 2 and self.state == "serving":
+                          return self.fail("the new run ended before taking over; starting another one")
+                      time.sleep(20)
+
               def gate_wait(self, method):
                   if method in ("GET", "HEAD", "OPTIONS"):
                       return 200
@@ -1667,6 +1672,7 @@ jobs:
               class S(http.server.ThreadingHTTPServer):
                   daemon_threads, request_queue_size = True, 512
               threading.Thread(target=old.tick, daemon=True).start()
+              threading.Thread(target=old.watch_new, daemon=True).start()
               threading.Thread(target=S(("127.0.0.1", 9992), G).serve_forever, daemon=True).start()
               log("control server ready")
               S(("127.0.0.1", 9991), H).serve_forever()
@@ -2343,6 +2349,36 @@ jobs:
             fi
           fi
 
+          # A fresh runner sometimes has something on our ports for a moment. Wait, then stop it, and only then give up.
+          port_user() { sudo ss -Htulpn "sport = :$1" 2>/dev/null || true; }
+          for port in 80 443 3000; do
+            who=$(port_user "$port")
+            [ -z "$who" ] && continue
+            echo "[PORTS] Port ${port} is busy on this fresh runner: $(echo "$who" | tr -s ' ' | tr '\n' ';')"
+            for n in $(seq 1 30); do
+              sleep 1
+              who=$(port_user "$port")
+              [ -z "$who" ] && break
+              if [ "$n" = "8" ]; then
+                for svc in nginx apache2 lighttpd caddy haproxy; do
+                  if systemctl is-active --quiet "$svc" 2>/dev/null; then sudo systemctl stop "$svc" || true; fi
+                done
+              elif [ "$n" = "12" ] || [ "$n" = "20" ]; then
+                for pid in $(echo "$who" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do
+                  comm=$(cat "/proc/$pid/comm" 2>/dev/null || true)
+                  case "$comm" in ""|Runner*|hosted*|provj*|waagent*|WALinux*|python3*|systemd*|sshd*|dockerd*) continue ;; esac
+                  echo "[PORTS] Stopping ${comm} (pid ${pid}) on port ${port}"
+                  if [ "$n" = "12" ]; then sudo kill "$pid" 2>/dev/null || true; else sudo kill -9 "$pid" 2>/dev/null || true; fi
+                done
+              fi
+            done
+            if [ -n "$who" ]; then
+              echo "::error::Port ${port} is still in use on this runner: $(echo "$who" | tr -s ' ' | head -n1)"
+              exit 1
+            fi
+            echo "[PORTS] Port ${port} is free now."
+          done
+
           if [ "$FREE_DISK" = "true" ]; then
             nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/edge_driver /usr/local/share/gecko_driver /usr/local/share/chromedriver /usr/local/share/vcpkg /usr/local/share/phantomjs* /usr/local/julia* /usr/local/.ghcup /usr/share/miniconda /opt/az /usr/local/aws-cli /usr/local/aws-sam-cli /usr/local/google-cloud-sdk /usr/share/gradle* /usr/share/apache-maven* /usr/share/ant /usr/share/sbt /usr/share/kotlinc /usr/lib/jvm /usr/lib/firefox /opt/google/chrome /opt/microsoft/msedge /home/runner/.rustup /home/runner/.cargo /usr/local/lib/heroku /var/log/journal/* && apt-get clean' >/dev/null 2>&1 &
           fi
@@ -2843,6 +2879,7 @@ jobs:
           begin_handoff() {
             local P2P_SNAP="/tmp/cf_router/handoff_snapshot.tar.zst" P2P_TOK P2P_KEY P2P_URL="" CORE_P2P hk rc
             echo "[24/7-RENEW] Preparing handoff; this runner keeps serving until the next one is fully up..."
+            sudo rm -f /tmp/cf_router/p2p_dispatched
             touch /tmp/cf_router/p2p_active
             exec 8>/tmp/cf_router/backup.lock
             flock -w 180 8 || true
@@ -2948,6 +2985,7 @@ jobs:
               control_ok "$P2P_URL" 10 || return 1
             fi
             dispatch_next_session "$P2P_URL" "$P2P_TOK" || return 1
+            touch /tmp/cf_router/p2p_dispatched
             echo "[24/7-RENEW] Next runner triggered. Waiting until all of its apps are up..."
             /tmp/notify.sh "Handoff started: ${PANEL_URL} (old runner still serving)" &
           }
